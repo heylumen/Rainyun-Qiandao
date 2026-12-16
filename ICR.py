@@ -265,7 +265,7 @@ def extract_black_regions(
     rectangles = []
     for cnt in contours:
         x, y, w, h = cv2.boundingRect(cnt)
-        if w * h >= min_area:  # 忽略面积太小的区域
+        if w > 0 and h > 0 and w * h >= min_area:  # 排除宽高为零的退化轮廓
             rectangles.append((x, y, w, h))
 
     if merged:
@@ -700,7 +700,7 @@ def display_match_comparisons(original_bg, original_sprite, matches):
         return
 
     # 创建一个大图，每个match一行，每行3列
-    fig, axes = plt.subplots(num_matches, 3, figsize=(12, 4 * num_matches))
+    _fig, axes = plt.subplots(num_matches, 3, figsize=(12, 4 * num_matches))
 
     # 如果只有一个匹配，axes的维度会不同，需要调整
     if num_matches == 1:
@@ -852,7 +852,7 @@ if __name__ == "__main__":
 
     # 检查文件是否存在
     if not Path(bg).exists() or not Path(sprite).exists():
-        print("测试图片不存在，请确保tests/bg.jpg和tests/sprite.jpg存在")
+        print("测试图片不存在，请先由 process_captcha 在内存中提供验证码图片")
     else:
         start_time = time.time()
         result = main(bg, sprite, 'template', True, True)

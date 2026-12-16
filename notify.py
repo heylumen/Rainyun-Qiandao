@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.parse
 import smtplib
+import ssl
 from email.mime.text import MIMEText
 from email.header import Header
 from email.utils import formataddr
@@ -94,6 +95,7 @@ push_config = {
     'TG_PROXY_AUTH': '',                # tg 代理认证参数
     'TG_PROXY_HOST': '',                # tg 机器人的 TG_PROXY_HOST
     'TG_PROXY_PORT': '',                # tg 机器人的 TG_PROXY_PORT
+    'TG_PROXY_SCHEME': 'https',         # TG 代理协议，仅允许 https
 
     'AIBOTK_KEY': '',                   # 智能微秘书 个人中心的apikey 文档地址：http://wechat.aibotk.com/docs/about
     'AIBOTK_TYPE': '',                  # 智能微秘书 发送目标 room 或 contact
@@ -130,6 +132,28 @@ for k in push_config:
         push_config[k] = v
 
 
+def _strict_bool(value):
+    """严格解析布尔配置；无法识别的值返回 None，由调用方失败关闭。"""
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower()
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off", ""):
+        return False
+    return None
+
+
+def _require_https_url(url):
+    """可配置远端端点一律要求带主机名的 HTTPS；本地/HTTP 端点由用户改 TLS 代理。"""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        return (parsed.scheme.lower() == "https" and bool(parsed.hostname)
+                and parsed.username is None and parsed.password is None)
+    except ValueError:
+        return False
+
+
 def bark(title: str, content: str) -> None:
     """
     使用 bark 推送消息。
@@ -141,6 +165,9 @@ def bark(title: str, content: str) -> None:
 
     if push_config.get("BARK_PUSH").startswith("http"):
         url = f'{push_config.get("BARK_PUSH")}'
+        if not url.lower().startswith("https://"):
+            print("bark 仅允许 HTTPS URL，拒绝发送")
+            return False
     else:
         url = f'https://api.day.app/{push_config.get("BARK_PUSH")}'
 
@@ -171,8 +198,9 @@ def bark(title: str, content: str) -> None:
 
     if response["code"] == 200:
         print("bark 推送成功！")
-    else:
-        print("bark 推送失败！")
+        return True
+    print("bark 推送失败！")
+    return False
 
 
 def console(title: str, content: str) -> None:
@@ -180,6 +208,7 @@ def console(title: str, content: str) -> None:
     使用 控制台 推送消息。
     """
     print(f"{title}\n\n{content}")
+    return True
 
 
 def dingding_bot(title: str, content: str) -> None:
@@ -208,8 +237,9 @@ def dingding_bot(title: str, content: str) -> None:
 
     if not response["errcode"]:
         print("钉钉机器人 推送成功！")
-    else:
-        print("钉钉机器人 推送失败！")
+        return True
+    print("钉钉机器人 推送失败！")
+    return False
 
 
 def feishu_bot(title: str, content: str) -> None:
@@ -227,8 +257,9 @@ def feishu_bot(title: str, content: str) -> None:
 
     if response.get("StatusCode") == 0 or response.get("code") == 0:
         print("飞书 推送成功！")
-    else:
-        print("飞书 推送失败！错误信息如下：\n", response)
+        return True
+    print("飞书 推送失败！HTTP 状态或业务码异常")
+    return False
 
 
 def go_cqhttp(title: str, content: str) -> None:
@@ -240,13 +271,17 @@ def go_cqhttp(title: str, content: str) -> None:
         return
     print("go-cqhttp 服务启动")
 
+    if not _require_https_url(push_config.get("GOBOT_URL")):
+        print("go-cqhttp 的 GOBOT_URL 仅允许 HTTPS，拒绝发送凭据")
+        return False
     url = f'{push_config.get("GOBOT_URL")}?access_token={push_config.get("GOBOT_TOKEN")}&{push_config.get("GOBOT_QQ")}&message=标题:{title}\n内容:{content}'
     response = requests.get(url, timeout=15).json()
 
     if response["status"] == "ok":
         print("go-cqhttp 推送成功！")
-    else:
-        print("go-cqhttp 推送失败！")
+        return True
+    print("go-cqhttp 推送失败！")
+    return False
 
 
 def gotify(title: str, content: str) -> None:
@@ -258,6 +293,9 @@ def gotify(title: str, content: str) -> None:
         return
     print("gotify 服务启动")
 
+    if not _require_https_url(push_config.get("GOTIFY_URL")):
+        print("gotify 的 GOTIFY_URL 仅允许 HTTPS，拒绝发送 token")
+        return False
     url = f'{push_config.get("GOTIFY_URL")}/message?token={push_config.get("GOTIFY_TOKEN")}'
     data = {
         "title": title,
@@ -268,8 +306,9 @@ def gotify(title: str, content: str) -> None:
 
     if response.get("id"):
         print("gotify 推送成功！")
-    else:
-        print("gotify 推送失败！")
+        return True
+    print("gotify 推送失败！")
+    return False
 
 
 def iGot(title: str, content: str) -> None:
@@ -288,8 +327,9 @@ def iGot(title: str, content: str) -> None:
 
     if response["ret"] == 0:
         print("iGot 推送成功！")
-    else:
-        print(f'iGot 推送失败！{response["errMsg"]}')
+        return True
+    print("iGot 推送失败！")
+    return False
 
 
 def serverJ(title: str, content: str) -> None:
@@ -325,10 +365,12 @@ def serverJ(title: str, content: str) -> None:
 
     if response.get("errno") == 0 or response.get("code") == 0:
         print("serverJ 推送成功！")
-    else:
-        # 业务失败必须抛出让 send() 感知：否则调用方会误认为已成功通知而跳过兜底
-        raise RuntimeError(
-            f"serverJ 推送失败！HTTP {resp.status_code} 错误信息：{response.get('message')}")
+        return True
+    # 业务失败必须抛出让 send() 感知；错误文案脱敏后仅保留短诊断信息。
+    detail = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[邮箱已脱敏]",
+                    str(response.get("message") or ""))
+    detail = re.sub(r"[A-Za-z0-9_\-]{24,}", "[令牌已脱敏]", detail)[:120]
+    raise RuntimeError(f"serverJ 推送失败！HTTP {resp.status_code}：{detail}")
 
 
 def pushdeer(title: str, content: str) -> None:
@@ -348,13 +390,17 @@ def pushdeer(title: str, content: str) -> None:
     url = "https://api2.pushdeer.com/message/push"
     if push_config.get("DEER_URL"):
         url = push_config.get("DEER_URL")
+    if not _require_https_url(url):
+        print("PushDeer 的 DEER_URL 仅允许 HTTPS，拒绝发送")
+        return False
 
     response = requests.post(url, data=data, timeout=15).json()
 
     if len(response.get("content").get("result")) > 0:
         print("PushDeer 推送成功！")
-    else:
-        print("PushDeer 推送失败！错误信息：", response)
+        return True
+    print("PushDeer 推送失败！")
+    return False
 
 
 def chat(title: str, content: str) -> None:
@@ -367,12 +413,16 @@ def chat(title: str, content: str) -> None:
     print("chat 服务启动")
     data = "payload=" + json.dumps({"text": title + "\n" + content})
     url = push_config.get("CHAT_URL") + push_config.get("CHAT_TOKEN")
+    if not url.lower().startswith("https://"):
+        print("Chat 通知仅允许 HTTPS URL，拒绝发送")
+        return False
     response = requests.post(url, data=data, timeout=15)
 
     if response.status_code == 200:
         print("Chat 推送成功！")
-    else:
-        print("Chat 推送失败！错误信息：", response)
+        return True
+    print("Chat 推送失败！")
+    return False
 
 
 def pushplus_bot(title: str, content: str) -> None:
@@ -384,7 +434,7 @@ def pushplus_bot(title: str, content: str) -> None:
         return
     print("PUSHPLUS 服务启动")
 
-    url = "http://www.pushplus.plus/send"
+    url = "https://www.pushplus.plus/send"
     data = {
         "token": push_config.get("PUSH_PLUS_TOKEN"),
         "title": title,
@@ -395,19 +445,19 @@ def pushplus_bot(title: str, content: str) -> None:
     headers = {"Content-Type": "application/json"}
     response = requests.post(url=url, data=body, headers=headers, timeout=15).json()
 
-    if response["code"] == 200:
+    if response.get("code") == 200:
         print("PUSHPLUS 推送成功！")
+        return True
 
-    else:
-        url_old = "http://pushplus.hxtrip.com/send"
-        headers["Accept"] = "application/json"
-        response = requests.post(url=url_old, data=body, headers=headers, timeout=15).json()
-
-        if response["code"] == 200:
-            print("PUSHPLUS(hxtrip) 推送成功！")
-
-        else:
-            print("PUSHPLUS 推送失败！")
+    # 旧域名仅允许 HTTPS，不能为兼容而明文回传 token。
+    url_old = "https://pushplus.hxtrip.com/send"
+    headers["Accept"] = "application/json"
+    response = requests.post(url=url_old, data=body, headers=headers, timeout=15).json()
+    if response.get("code") == 200:
+        print("PUSHPLUS(hxtrip) 推送成功！")
+        return True
+    print("PUSHPLUS 推送失败！")
+    return False
 
 
 def weplus_bot(title: str, content: str) -> None:
@@ -436,10 +486,11 @@ def weplus_bot(title: str, content: str) -> None:
     headers = {"Content-Type": "application/json"}
     response = requests.post(url=url, data=body, headers=headers, timeout=15).json()
 
-    if response["code"] == 200:
+    if response.get("code") == 200:
         print("微加机器人 推送成功！")
-    else:
-        print("微加机器人 推送失败！")
+        return True
+    print("微加机器人 推送失败！")
+    return False
 
 
 def qmsg_bot(title: str, content: str) -> None:
@@ -455,10 +506,11 @@ def qmsg_bot(title: str, content: str) -> None:
     payload = {"msg": f'{title}\n\n{content.replace("----", "-")}'.encode("utf-8")}
     response = requests.post(url=url, params=payload, timeout=15).json()
 
-    if response["code"] == 0:
+    if response.get("code") == 0:
         print("qmsg 推送成功！")
-    else:
-        print(f'qmsg 推送失败！{response["reason"]}')
+        return True
+    print("qmsg 推送失败！")
+    return False
 
 
 def wecom_app(title: str, content: str) -> None:
@@ -468,10 +520,14 @@ def wecom_app(title: str, content: str) -> None:
     if not push_config.get("QYWX_AM"):
         print("QYWX_AM 未设置!!\n取消推送")
         return
+    origin = push_config.get("QYWX_ORIGIN") or "https://qyapi.weixin.qq.com"
+    if not _require_https_url(origin):
+        print("企业微信 QYWX_ORIGIN 仅允许 HTTPS，拒绝发送 secret/token")
+        return False
     QYWX_AM_AY = re.split(",", push_config.get("QYWX_AM"))
-    if 4 < len(QYWX_AM_AY) > 5:
-        print("QYWX_AM 设置错误!!\n取消推送")
-        return
+    if len(QYWX_AM_AY) not in (4, 5):
+        print("QYWX_AM 设置错误：需要 4 或 5 段配置!!\n取消推送")
+        return False
     print("企业微信 APP 服务启动")
 
     corpid = QYWX_AM_AY[0]
@@ -492,8 +548,9 @@ def wecom_app(title: str, content: str) -> None:
 
     if response == "ok":
         print("企业微信推送成功！")
-    else:
-        print("企业微信推送失败！错误信息如下：\n", response)
+        return True
+    print("企业微信推送失败！")
+    return False
 
 
 class WeCom:
@@ -501,9 +558,12 @@ class WeCom:
         self.CORPID = corpid
         self.CORPSECRET = corpsecret
         self.AGENTID = agentid
-        self.ORIGIN = "https://qyapi.weixin.qq.com"
-        if push_config.get("QYWX_ORIGIN"):
-            self.ORIGIN = push_config.get("QYWX_ORIGIN")
+        self.ORIGIN = push_config.get("QYWX_ORIGIN") or "https://qyapi.weixin.qq.com"
+        self._validate_origin()
+
+    def _validate_origin(self):
+        if not _require_https_url(self.ORIGIN):
+            raise ValueError("WeCom origin must use HTTPS")
 
     def get_access_token(self):
         url = f"{self.ORIGIN}/cgi-bin/gettoken"
@@ -567,9 +627,10 @@ def wecom_bot(title: str, content: str) -> None:
         return
     print("企业微信机器人服务启动")
 
-    origin = "https://qyapi.weixin.qq.com"
-    if push_config.get("QYWX_ORIGIN"):
-        origin = push_config.get("QYWX_ORIGIN")
+    origin = push_config.get("QYWX_ORIGIN") or "https://qyapi.weixin.qq.com"
+    if not _require_https_url(origin):
+        print("企业微信 QYWX_ORIGIN 仅允许 HTTPS，拒绝发送 key")
+        return False
 
     url = f"{origin}/cgi-bin/webhook/send?key={push_config.get('QYWX_KEY')}"
     headers = {"Content-Type": "application/json;charset=utf-8"}
@@ -578,10 +639,11 @@ def wecom_bot(title: str, content: str) -> None:
         url=url, data=json.dumps(data), headers=headers, timeout=15
     ).json()
 
-    if response["errcode"] == 0:
+    if response.get("errcode") == 0:
         print("企业微信机器人推送成功！")
-    else:
-        print("企业微信机器人推送失败！")
+        return True
+    print("企业微信机器人推送失败！")
+    return False
 
 
 def telegram_bot(title: str, content: str) -> None:
@@ -595,6 +657,9 @@ def telegram_bot(title: str, content: str) -> None:
 
     if push_config.get("TG_API_HOST"):
         url = f"{push_config.get('TG_API_HOST')}/bot{push_config.get('TG_BOT_TOKEN')}/sendMessage"
+        if not url.lower().startswith("https://"):
+            print("Telegram API 主机仅允许 HTTPS URL，拒绝发送")
+            return False
     else:
         url = (
             f"https://api.telegram.org/bot{push_config.get('TG_BOT_TOKEN')}/sendMessage"
@@ -607,26 +672,46 @@ def telegram_bot(title: str, content: str) -> None:
     }
     proxies = None
     if push_config.get("TG_PROXY_HOST") and push_config.get("TG_PROXY_PORT"):
-        if push_config.get("TG_PROXY_AUTH") is not None and "@" not in push_config.get(
-            "TG_PROXY_HOST"
-        ):
-            push_config["TG_PROXY_HOST"] = (
-                push_config.get("TG_PROXY_AUTH")
-                + "@"
-                + push_config.get("TG_PROXY_HOST")
-            )
-        proxyStr = "http://{}:{}".format(
-            push_config.get("TG_PROXY_HOST"), push_config.get("TG_PROXY_PORT")
-        )
-        proxies = {"http": proxyStr, "https": proxyStr}
+        try:
+            port = int(push_config.get("TG_PROXY_PORT"))
+        except (TypeError, ValueError):
+            print("TG_PROXY_PORT 无效，拒绝发送")
+            return False
+        if not 0 < port < 65536:
+            print("TG_PROXY_PORT 超出范围，拒绝发送")
+            return False
+        proxy_scheme = str(push_config.get("TG_PROXY_SCHEME") or "https").strip().lower()
+        if proxy_scheme != "https":
+            print("TG_PROXY_SCHEME 仅允许 https，拒绝明文传递代理凭据")
+            return False
+        proxy_host = str(push_config.get("TG_PROXY_HOST") or "")
+        proxy_auth = push_config.get("TG_PROXY_AUTH")
+        if proxy_auth:
+            if "@" in proxy_host:
+                print("TG_PROXY_HOST 已包含凭据，请改用 TG_PROXY_AUTH")
+                return False
+            auth = str(proxy_auth)
+            username, separator, password = auth.partition(":")
+            auth_encoded = urllib.parse.quote(username, safe="")
+            if separator:
+                auth_encoded += ":" + urllib.parse.quote(password, safe="")
+            proxy_host = auth_encoded + "@" + proxy_host
+        proxy_str = f"https://{proxy_host}:{port}"
+        parsed_proxy = urllib.parse.urlsplit(proxy_str)
+        if (parsed_proxy.scheme != "https" or not parsed_proxy.hostname
+                or parsed_proxy.port != port):
+            print("Telegram 代理地址无效，拒绝发送")
+            return False
+        proxies = {"http": proxy_str, "https": proxy_str}
     response = requests.post(
         url=url, headers=headers, params=payload, proxies=proxies, timeout=15
     ).json()
 
-    if response["ok"]:
+    if response.get("ok"):
         print("tg 推送成功！")
-    else:
-        print("tg 推送失败！")
+        return True
+    print("tg 推送失败！")
+    return False
 
 
 def aibotk(title: str, content: str) -> None:
@@ -661,11 +746,11 @@ def aibotk(title: str, content: str) -> None:
     body = json.dumps(data).encode(encoding="utf-8")
     headers = {"Content-Type": "application/json"}
     response = requests.post(url=url, data=body, headers=headers, timeout=15).json()
-    print(response)
-    if response["code"] == 0:
+    if response.get("code") == 0:
         print("智能微秘书 推送成功！")
-    else:
-        print(f'智能微秘书 推送失败！{response["error"]}')
+        return True
+    print("智能微秘书 推送失败！")
+    return False
 
 
 def smtp(title: str, content: str) -> None:
@@ -700,14 +785,25 @@ def smtp(title: str, content: str) -> None:
     )
     message["Subject"] = Header(title, "utf-8")
 
+    use_ssl = _strict_bool(push_config.get("SMTP_SSL"))
+    if use_ssl is None:
+        print("SMTP_SSL 配置值无效，拒绝降级发送")
+        return False
+
+    smtp_server = None
     try:
-        # timeout 必设：SMTP 服务器在连接或投递阶段无响应时，
-        # 原实现会无限阻塞，导致 send() 永不返回、脚本无法结束
-        smtp_server = (
-            smtplib.SMTP_SSL(push_config.get("SMTP_SERVER"), timeout=15)
-            if push_config.get("SMTP_SSL") == "true"
-            else smtplib.SMTP(push_config.get("SMTP_SERVER"), timeout=15)
-        )
+        # 统一验证证书与主机名；SMTP_SSL 默认上下文不校验证书，不能直接使用。
+        tls_context = ssl.create_default_context()
+        if use_ssl:
+            smtp_server = smtplib.SMTP_SSL(
+                push_config.get("SMTP_SERVER"), timeout=15, context=tls_context)
+        else:
+            smtp_server = smtplib.SMTP(push_config.get("SMTP_SERVER"), timeout=15)
+            smtp_server.ehlo()
+            if not smtp_server.has_extn("starttls"):
+                raise RuntimeError("SMTP server does not support STARTTLS")
+            smtp_server.starttls(context=tls_context)
+            smtp_server.ehlo()
         smtp_server.login(
             push_config.get("SMTP_EMAIL"), push_config.get("SMTP_PASSWORD")
         )
@@ -716,10 +812,17 @@ def smtp(title: str, content: str) -> None:
             push_config.get("SMTP_EMAIL"),
             message.as_bytes(),
         )
-        smtp_server.close()
         print("SMTP 邮件 推送成功！")
-    except Exception as e:
-        print(f"SMTP 邮件 推送失败！{e}")
+        return True
+    except Exception as error:
+        print(f"SMTP 邮件 推送失败！{type(error).__name__}")
+        return False
+    finally:
+        if smtp_server is not None:
+            try:
+                smtp_server.quit()
+            except Exception:
+                pass
 
 
 def pushme(title: str, content: str) -> None:
@@ -736,6 +839,9 @@ def pushme(title: str, content: str) -> None:
         if push_config.get("PUSHME_URL")
         else "https://push.i-i.me/"
     )
+    if not _require_https_url(url):
+        print("PushMe 的 PUSHME_URL 仅允许 HTTPS，拒绝发送 key")
+        return False
     data = {
         "push_key": push_config.get("PUSHME_KEY"),
         "title": title,
@@ -747,8 +853,9 @@ def pushme(title: str, content: str) -> None:
 
     if response.status_code == 200 and response.text == "success":
         print("PushMe 推送成功！")
-    else:
-        print(f"PushMe 推送失败！{response.status_code} {response.text}")
+        return True
+    print(f"PushMe 推送失败！HTTP {response.status_code}")
+    return False
 
 
 def chronocat(title: str, content: str) -> None:
@@ -768,12 +875,16 @@ def chronocat(title: str, content: str) -> None:
     user_ids = re.findall(r"user_id=(\d+)", push_config.get("CHRONOCAT_QQ"))
     group_ids = re.findall(r"group_id=(\d+)", push_config.get("CHRONOCAT_QQ"))
 
+    if not _require_https_url(push_config.get("CHRONOCAT_URL")):
+        print("CHRONOCAT_URL 仅允许 HTTPS，拒绝发送 token")
+        return False
     url = f'{push_config.get("CHRONOCAT_URL")}/api/message/send'
     headers = {
         "Content-Type": "application/json",
         "Authorization": f'Bearer {push_config.get("CHRONOCAT_TOKEN")}',
     }
 
+    sent = False
     for chat_type, ids in [(1, user_ids), (2, group_ids)]:
         if not ids:
             continue
@@ -789,15 +900,17 @@ def chronocat(title: str, content: str) -> None:
             }
             response = requests.post(url, headers=headers, data=json.dumps(data), timeout=15)
             if response.status_code == 200:
+                sent = True
                 if chat_type == 1:
-                    print(f"QQ个人消息:{ids}推送成功！")
+                    print("QQ个人消息推送成功！")
                 else:
-                    print(f"QQ群消息:{ids}推送成功！")
+                    print("QQ群消息推送成功！")
             else:
                 if chat_type == 1:
-                    print(f"QQ个人消息:{ids}推送失败！")
+                    print("QQ个人消息推送失败！")
                 else:
-                    print(f"QQ群消息:{ids}推送失败！")
+                    print("QQ群消息推送失败！")
+    return sent
 
 
 def ntfy(title: str, content: str) -> None:
@@ -829,12 +942,17 @@ def ntfy(title: str, content: str) -> None:
         "Priority": priority
     }
     
-    url = push_config.get("NTFY_URL") + "/" + push_config.get("NTFY_TOPIC")
+    base_url = push_config.get("NTFY_URL") or "https://ntfy.sh"
+    if not _require_https_url(base_url):
+        print("Ntfy 的 NTFY_URL 仅允许 HTTPS，拒绝发送")
+        return False
+    url = base_url.rstrip("/") + "/" + push_config.get("NTFY_TOPIC")
     response = requests.post(url, data=data, headers=headers, timeout=15)
     if response.status_code == 200:  # 使用 response.status_code 进行检查
         print("Ntfy 推送成功！")
-    else:
-        print("Ntfy 推送失败！错误信息：", response.text)
+        return True
+    print("Ntfy 推送失败！")
+    return False
 
 def parse_headers(headers):
     if not headers:
@@ -870,20 +988,45 @@ def parse_string(input_string, value_format_fn=None):
     return matches
 
 
+def _transform_json_strings(value, transform):
+    """只转换 JSON 字符串值，键名保持原样，避免内容改写 JSON 结构。"""
+    if isinstance(value, dict):
+        return {key: _transform_json_strings(item, transform)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_transform_json_strings(item, transform) for item in value]
+    if isinstance(value, str):
+        return transform(value)
+    return value
+
+
+def _json_contains_placeholder(value, placeholder):
+    if isinstance(value, dict):
+        return any(_json_contains_placeholder(item, placeholder)
+                   for item in value.values())
+    if isinstance(value, list):
+        return any(_json_contains_placeholder(item, placeholder) for item in value)
+    return isinstance(value, str) and placeholder in value
+
+
 def parse_body(body, content_type, value_format_fn=None):
-    if not body or content_type == "text/plain":
-        return value_format_fn(body) if value_format_fn and body else body
-
-    parsed = parse_string(body, value_format_fn)
-
-    if content_type == "application/x-www-form-urlencoded":
-        data = urllib.parse.urlencode(parsed, doseq=True)
-        return data
+    if isinstance(body, str) and not body:
+        return body
+    if content_type == "text/plain":
+        return value_format_fn(body) if value_format_fn else body
 
     if content_type == "application/json":
-        data = json.dumps(parsed)
-        return data
+        try:
+            parsed_json = json.loads(body) if isinstance(body, str) else body
+        except (TypeError, ValueError) as error:
+            raise ValueError("WEBHOOK_BODY 不是合法 JSON") from error
+        if value_format_fn:
+            parsed_json = _transform_json_strings(parsed_json, value_format_fn)
+        return json.dumps(parsed_json, ensure_ascii=False)
 
+    parsed = parse_string(body, value_format_fn)
+    if content_type == "application/x-www-form-urlencoded":
+        return urllib.parse.urlencode(parsed, doseq=True)
     return parsed
 
 
@@ -900,32 +1043,58 @@ def custom_notify(title: str, content: str) -> None:
     WEBHOOK_URL = push_config.get("WEBHOOK_URL")
     WEBHOOK_METHOD = push_config.get("WEBHOOK_METHOD")
     WEBHOOK_CONTENT_TYPE = push_config.get("WEBHOOK_CONTENT_TYPE")
-    WEBHOOK_BODY = push_config.get("WEBHOOK_BODY")
+    WEBHOOK_BODY = push_config.get("WEBHOOK_BODY") or ""
     WEBHOOK_HEADERS = push_config.get("WEBHOOK_HEADERS")
+    if not _require_https_url(WEBHOOK_URL):
+        print("自定义通知仅允许 HTTPS URL")
+        return False
 
-    if "$title" not in WEBHOOK_URL and "$title" not in WEBHOOK_BODY:
-        print("请求头或者请求体中必须包含 $title 和 $content")
-        return
+    try:
+        json_template = (json.loads(WEBHOOK_BODY)
+                         if WEBHOOK_CONTENT_TYPE == "application/json" else None)
+    except (TypeError, ValueError):
+        print("自定义通知 WEBHOOK_BODY 不是合法 JSON")
+        return False
+
+    for placeholder in ("$title", "$content"):
+        in_url = placeholder in str(WEBHOOK_URL)
+        in_body = (_json_contains_placeholder(json_template, placeholder)
+                   if WEBHOOK_CONTENT_TYPE == "application/json"
+                   else placeholder in str(WEBHOOK_BODY))
+        if not (in_url or in_body):
+            print(f"自定义通知的 URL 或 JSON 字符串值/请求体必须包含 {placeholder}")
+            return False
+
+    def _fill(template):
+        # 仅作为 JSON 解析后的字符串值转换或纯文本替换；
+        # 单次正则替换避免 title 中的字面量 "$content" 被二次展开。
+        return re.sub(
+            r"\$(?:title|content)",
+            lambda match: title if match.group(0) == "$title" else content,
+            str(template),
+        )
 
     headers = parse_headers(WEBHOOK_HEADERS)
-    body = parse_body(
-        WEBHOOK_BODY,
-        WEBHOOK_CONTENT_TYPE,
-        lambda v: v.replace("$title", title.replace("\n", "\\n")).replace(
-            "$content", content.replace("\n", "\\n")
-        ),
-    )
-    formatted_url = WEBHOOK_URL.replace(
-        "$title", urllib.parse.quote_plus(title)
-    ).replace("$content", urllib.parse.quote_plus(content))
-    response = requests.request(
-        method=WEBHOOK_METHOD, url=formatted_url, headers=headers, timeout=15, data=body
-    )
+    try:
+        body = parse_body(
+            json_template if WEBHOOK_CONTENT_TYPE == "application/json" else WEBHOOK_BODY,
+            WEBHOOK_CONTENT_TYPE, _fill)
+        formatted_url = str(WEBHOOK_URL).replace(
+            "$title", urllib.parse.quote_plus(title)
+        ).replace("$content", urllib.parse.quote_plus(content))
+        response = requests.request(
+            method=WEBHOOK_METHOD, url=formatted_url, headers=headers,
+            timeout=15, data=body, allow_redirects=False
+        )
+    except Exception as error:
+        print(f"自定义通知请求失败: {type(error).__name__}")
+        return False
 
-    if response.status_code == 200:
+    if 200 <= response.status_code < 300:
         print("自定义通知推送成功！")
-    else:
-        print(f"自定义通知推送失败！{response.status_code} {response.text}")
+        return True
+    print(f"自定义通知推送失败！HTTP {response.status_code}")
+    return False
 
 
 def one() -> str:
@@ -944,7 +1113,7 @@ def add_notify_function():
     notify_function = []
     if push_config.get("BARK_PUSH"):
         notify_function.append(bark)
-    if push_config.get("CONSOLE"):
+    if push_config.get("CONSOLE") and _strict_bool(push_config.get("CONSOLE")) is True:
         notify_function.append(console)
     if push_config.get("DD_BOT_TOKEN") and push_config.get("DD_BOT_SECRET"):
         notify_function.append(dingding_bot)
@@ -1031,16 +1200,15 @@ def send(title: str, content: str, ignore_default_config: bool = False, **kwargs
             print(f"{title} 在SKIP_PUSH_TITLE环境变量内，跳过推送！")
             return "skipped"
 
-    hitokoto = push_config.get("HITOKOTO")
-    if hitokoto != "false":
-        extra = one()
-        if extra:
-            content += "\n\n" + extra
-
     notify_function = add_notify_function()
     if not notify_function:
         print("未配置任何通知渠道，跳过推送")
         return "failed"
+
+    if _strict_bool(push_config.get("HITOKOTO")) is not False:
+        extra = one()
+        if extra:
+            content += "\n\n" + extra
 
     # 各渠道在线程内执行：线程异常不会传播到主线程，
     # 必须收集每个渠道的结果并返回，调用方据此判断是否需要兜底通知
@@ -1048,11 +1216,12 @@ def send(title: str, content: str, ignore_default_config: bool = False, **kwargs
 
     def _run_channel(mode):
         try:
-            mode(title, content)
-            results.append(True)
+            outcome = mode(title, content)
+            results.append(outcome is True)
+            if outcome is not True:
+                print(f"{mode.__name__} 未确认送达")
         except Exception as channel_error:
-            # 只输出渠道名与异常类型：requests 异常消息常含完整 URL，
-            # 而 serverJ 的 URL 内嵌 PUSH_KEY、飞书内嵌 FSKEY，直接打印会泄漏凭据
+            # 只输出渠道名与异常类型：请求异常常含内嵌凭据的 URL。
             print(f"{mode.__name__} 推送异常: {type(channel_error).__name__}")
             results.append(False)
 

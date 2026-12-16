@@ -33,9 +33,10 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+    # 动作固定到不可变提交；升级时人工审查后同步修改 SHA 与注释版本。
     steps:
       - name: 检出仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # 必须是完整历史（或足够深）：去重要靠 git log --grep 查找最近的保活提交，
           # fetch-depth: 1 只能看到最新一个提交，若其后又有普通提交则找不到，
@@ -62,7 +63,6 @@ jobs:
           git commit --allow-empty -m "chore: keepalive（防止 60 天不活跃导致定时任务被禁用）"
           git push
 
-      # 保活失败必须告警：否则 60 天后所有 schedule 会被静默禁用，签到彻底停摆
       # 保活失败必须告警，否则 60 天后所有 schedule 会被静默禁用。
       # 与签到 workflow 的兜底通知保持一致：支持 Server 酱（含 Turbo 前缀）、Bark、飞书，
       # 任一渠道送达即视为告警成功；只在全部缺失/失败时才算未告警。
@@ -94,13 +94,16 @@ jobs:
           if [ -n "${BARK_PUSH:-}" ]; then
             BARK_URL="$BARK_PUSH"
             case "$BARK_URL" in
-              http*) ;;
+              https://*) ;;
+              http://*) echo "Bark 仅允许 HTTPS，跳过"; BARK_URL="" ;;
               *) BARK_URL="https://api.day.app/${BARK_PUSH}" ;;
             esac
-            PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" '{title:$t, body:$b, group:"雨云签到"}')
-            if curl -s --connect-timeout 10 --max-time 30 -X POST "$BARK_URL" \
-                 -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
-              SENT=1
+            if [ -n "$BARK_URL" ]; then
+              PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" '{title:$t, body:$b, group:"雨云签到"}')
+              if curl -s --connect-timeout 10 --max-time 30 -X POST "$BARK_URL" \
+                   -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
+                SENT=1
+              fi
             fi
           fi
 

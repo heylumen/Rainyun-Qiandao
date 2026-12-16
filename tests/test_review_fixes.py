@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -85,15 +86,23 @@ class CookieAtomicWriteTests(unittest.TestCase):
             # Cookie 目录已改为基于脚本目录的常量（不再依赖 CWD），
             # 测试改为 patch 该常量指向临时目录
             cookie_dir = os.path.join(d, "cookies")
-            with patch.object(rainyun, "COOKIE_DIR", cookie_dir):
+            key_path = os.path.join(d, "cookie.key")
+            with patch.object(rainyun, "COOKIE_DIR", cookie_dir), \
+                 patch.object(rainyun, "COOKIE_KEY_PATH", key_path), \
+                 patch.dict(os.environ, {"COOKIE_PERSISTENCE": "true"}, clear=False):
+                os.environ.pop("COOKIE_ENCRYPTION_KEY", None)
                 rainyun.save_cookies(driver, "user@example.com")
                 files = os.listdir(cookie_dir)
-                # 不应残留 .tmp 临时文件
                 self.assertFalse([f for f in files if f.endswith(".tmp")], f"残留临时文件: {files}")
                 target = [f for f in files if f.endswith(".json")][0]
-                with open(os.path.join(cookie_dir, target), encoding="utf-8") as f:
-                    data = json.load(f)   # 必须是完整可解析的 JSON
+                raw = Path(cookie_dir, target).read_bytes()
+                self.assertNotIn(b"session", raw)
+                self.assertNotIn(b"abc", raw)
+                data = json.loads(rainyun._cookie_cipher().decrypt(raw).decode("utf-8"))
                 self.assertEqual(data[0]["name"], "session")
+                if os.name == "posix":
+                    self.assertEqual(os.stat(os.path.join(cookie_dir, target)).st_mode & 0o777, 0o600)
+                    self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
 
 
 class PageHintsRedactionTests(unittest.TestCase):
@@ -258,7 +267,7 @@ class SingleOptionNoFallbackTests(unittest.TestCase):
     """缺陷：唯一选项不匹配时原实现会回退点击它——若该选项是抽奖券，等于替用户放弃积分。"""
 
     def test_no_first_button_fallback_in_source(self):
-        src = open(rainyun.__file__, encoding="utf-8").read()
+        src = Path(rainyun.__file__).read_text(encoding="utf-8")
         self.assertNotIn("按该选项处理", src,
                          "不得保留「仅一个选项就按它处理」的回退")
         self.assertNotIn("len(buttons) == 1", src,
@@ -269,11 +278,11 @@ class BlockedNotRetryableTests(unittest.TestCase):
     """缺陷：需绑定/实名属于不可重试错误，原实现仍会重试 3 轮空耗运行时长。"""
 
     def test_blocked_returns_not_retryable(self):
-        src = open(rainyun.__file__, encoding="utf-8").read()
+        src = Path(rainyun.__file__).read_text(encoding="utf-8")
         self.assertIn("'retryable': False", src, "blocked 分支应标记 retryable=False")
 
     def test_run_all_accounts_honours_retryable_flag(self):
-        src = open(rainyun.__file__, encoding="utf-8").read()
+        src = Path(rainyun.__file__).read_text(encoding="utf-8")
         self.assertIn("result.get('retryable') is False", src,
                       "run_all_accounts 应识别不可重试标记")
 
@@ -399,7 +408,7 @@ class RunCheckinBranchTests(unittest.TestCase):
 
 
 class ServerJChannelTests(unittest.TestCase):
-    """缺陷：21 个通知渠道中 serverJ 仅被「日志脱敏」用例间接引用，
+    """缺陷：22 个通知渠道中 serverJ 仅被「日志脱敏」用例间接引用，
     URL 构造分支与业务失败路径均无测试；而非 JSON 响应（限流页/网关错误）
     此前只会表现为 JSONDecodeError，无法判断原因。"""
 

@@ -14,41 +14,49 @@ on:
         type: boolean
         default: false
       account_index:
-        description: '仅执行第 N 个账号（1 起，留空=全部）。用于先跑通单个账号'
+        description: '仅执行第 N 个账号（1 起，留空=全部）。用于单个账号调试'
         type: string
         required: false
         default: ''
+      retry_indexes:
+        description: '内部补跑：仅执行失败账号序号（逗号分隔，平时留空）'
+        type: string
+        required: false
+        default: ''
+      is_retry:
+        description: '是否为失败补跑（由补跑 job 自动传入，用于阻止再次触发补跑）'
+        type: boolean
+        default: false
 
 # 顶层最小权限：CodeQL 的 actions/missing-workflow-permissions 规则要求
 # 工作流声明 permissions；job 级别可在此基础上下发更具体的权限
 permissions:
   contents: read
 
-# 同一时间只允许一个签到运行：避免两次运行并发时互相覆盖/清理对方的 Cookie 缓存
+# 同一时间只允许一个完整签到运行进入主组，避免重复运行互相覆盖缓存。
+# 单账号手动调试使用独立并发组，不占用待执行的定时运行名额。
 concurrency:
-  # 单账号验证使用独立并发组：GitHub 同一组只保留 1 个运行 + 1 个排队，
-  # 新的排队运行会顶掉已有的排队运行。若手动单账号调试与当天定时运行共用一组，
-  # 手动触发的排队可能把待跑的定时运行挤掉，导致当天漏签。
   group: rainyun-signin-${{ (github.event_name == 'workflow_dispatch' && inputs.account_index != '' && inputs.account_index != '0') && format('acc{0}', inputs.account_index) || 'main' }}
   cancel-in-progress: false
 
 jobs:
   # 门禁：单测不过就不执行签到，避免把已知坏的代码推到线上。
-  # 测试失败时单独发一次通知——此时 sign-in 被跳过，其内部兜底通知不会触发。
   test:
     name: 单元测试
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      notified: ${{ steps.test_notify.outcome }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: 设置Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.15'
 
       - name: 缓存Python依赖
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-python-test-${{ hashFiles('**/requirements.txt') }}
@@ -64,9 +72,11 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: 测试失败通知
-        if: failure()
+        id: test_notify
+        if: failure() && (github.event_name == 'schedule' || inputs.notify == true)
         env:
-          # 复用主流程的通知渠道，避免只支持 Server 酱时其他渠道用户收不到告警
+          HITOKOTO: ${{ vars.HITOKOTO || 'true' }}
+          NOTIFY_ONLY_FAILURE: ${{ vars.NOTIFY_ONLY_FAILURE || 'false' }}
           PUSH_PLUS_TOKEN: ${{ secrets.PUSH_PLUS_TOKEN }}
           PUSH_PLUS_USER: ${{ secrets.PUSH_PLUS_USER }}
           BARK_PUSH: ${{ secrets.BARK_PUSH }}
@@ -86,6 +96,7 @@ jobs:
         run: |
           python - <<'PY'
           import os
+          import sys
           from datetime import datetime, timedelta, timezone
 
           import notify
@@ -99,28 +110,53 @@ jobs:
           ])
           result = notify.send("❌ 单元测试失败，签到已暂停", content)
           print(f"通知结果: {result}")
+          sys.exit(0 if result in ("ok", "skipped") else 1)
           PY
 
-  sign-in:
+  # 只输出账号序号与哈希，不输出用户名或密码。后续每个矩阵任务都是独立新 runner，
+  # 因此不会继承前一个账号的 Chrome/Xvfb 进程、页面属性或出口连接状态。
+  prepare:
+    name: 生成账号隔离矩阵
     needs: test
     runs-on: ubuntu-latest
-    # 防止脚本挂起（如外部服务无响应）长时间占用运行额度
-    # 最坏情况（6 个账号全部卡在 Cap 且各重试 3 次）约需 28 分钟，
-    # 留出余量避免被强杀时来不及发送兜底通知
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: write  # 允许删除缓存
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      account_count: ${{ steps.matrix.outputs.account_count }}
+      account_indexes: ${{ steps.matrix.outputs.account_indexes }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # 跨运行去重：缓存里只存最近一次成功签到的日期（北京时间）。
-      # 当日已成功签到则跳过全部耗时步骤，避免重复触发时反复打开浏览器、登录。
-      - name: 生成用户名哈希
-        id: hash
+      - name: 设置Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.15'
+
+      - name: 生成矩阵
+        id: matrix
+        env:
+          RAINYUN_USER: ${{ secrets.RAINYUN_USER }}
+          RAINYUN_PASS: ${{ secrets.RAINYUN_PASS }}
+          ACCOUNT_KEY_SECRET: ${{ secrets.ACCOUNT_KEY_SECRET }}
+          REQUESTED_ACCOUNT_INDEX: ${{ inputs.account_index }}
+          RETRY_INDEXES: ${{ inputs.retry_indexes }}
         run: |
-          USER_HASH=$(echo -n "${{ secrets.RAINYUN_USER }}" | sha256sum | cut -c1-16)
-          echo "user_hash=$USER_HASH" >> $GITHUB_OUTPUT
+          python ci_accounts.py matrix \
+            --only-index "${REQUESTED_ACCOUNT_INDEX:-0}" \
+            --only-indexes "${RETRY_INDEXES:-}"
+
+  sign-in:
+    name: 签到账号 ${{ matrix.index }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    # 单账号仅尝试一次；签到 POST 4xx/5xx 先复查页面/积分，确认未生效才交给新 runner。
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: 获取今日日期
         id: today
@@ -128,228 +164,241 @@ jobs:
           TZ: Asia/Shanghai
         run: echo "date=$(date +%F)" >> "$GITHUB_OUTPUT"
 
-      - name: 恢复签到状态缓存
-        uses: actions/cache/restore@v6
+      # 成功账号写入今日日期后跳过；失败账号不写日期，后续独立 runner 会重新执行。
+      - name: 恢复本账号签到状态缓存
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: temp/checkin-state.txt
-          key: rainyun-state-${{ steps.hash.outputs.user_hash }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
+          key: rainyun-account-state-${{ matrix.account_key }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
           restore-keys: |
-            rainyun-state-${{ steps.hash.outputs.user_hash }}-
+            rainyun-account-state-${{ matrix.account_key }}-
 
-      - name: 判断今日是否已签到
+      - name: 判断本账号今日是否已签到
         id: state
         env:
           TODAY: ${{ steps.today.outputs.date }}
-          ACCOUNT_INDEX: ${{ inputs.account_index }}
         run: |
-          mkdir -p temp
+          mkdir -p temp/results
           LAST="$(cat temp/checkin-state.txt 2>/dev/null || true)"
-          # 单账号验证模式不参与去重：它只跑 1 个账号、且成功后不写全局状态，
-          # 若今天全量已成功仍应允许单独验证某个账号，否则手动调试永远被跳过
-          if [ -n "${ACCOUNT_INDEX:-}" ] && [ "${ACCOUNT_INDEX}" != "0" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "单账号验证模式（index=${ACCOUNT_INDEX}），跳过去重判断"
-          elif [ "$LAST" = "$TODAY" ]; then
+          if [ "$LAST" = "$TODAY" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "今日（$TODAY）已签到成功，跳过本次执行"
+            echo "账号 #${{ matrix.index }} 今日（$TODAY）已签到成功，跳过重复执行"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "最近成功签到日期: ${LAST:-无}，本次需要执行"
+            echo "账号 #${{ matrix.index }} 最近成功日期: ${LAST:-无}，本次需要执行"
           fi
-          # 缓存路径必须存在才能保存；失败时不写入日期，不会被误判为已签到
           [ -f temp/checkin-state.txt ] || : > temp/checkin-state.txt
 
       - name: 设置Python
-        if: steps.state.outputs.skip != 'true'
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          # 说明：runner 镜像已升级至 Ubuntu 26.04，官方 versions-manifest 中
-          # Python 3.9 最高仅提供到 Ubuntu 24.04 构建，故 3.9 会直接报
-          # "The version '3.9' ... was not found for Ubuntu 26.04"，导致「设置Python」
-          # 步骤失败、后续签到步骤全部 skipped。
-          # 现使用最新稳定版 3.15（manifest 已提供 26.04 x64 构建；本项目的 opencv 为
-          # cp37-abi3 稳定 ABI wheel、selenium/requests/webdriver-manager 均为纯 Python，兼容）。
-          # 若后续新版本出现兼容问题，可直接回退为 '3.13' 或 '3.12'。
           python-version: '3.15'
-      
+
       - name: 缓存Python依赖
         if: steps.state.outputs.skip != 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-python-${{ hashFiles('**/requirements.txt') }}
           restore-keys: |
             ${{ runner.os }}-python-
-      
+
       - name: 安装依赖
         if: steps.state.outputs.skip != 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-      
-      # 移除Chrome浏览器缓存，因为缓存系统目录可能导致权限问题
-      # 使用webdriver-manager自动管理ChromeDriver，无需缓存
-      
+
       - name: 安装Chrome和ChromeDriver
         if: steps.state.outputs.skip != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y google-chrome-stable curl unzip jq xvfb fonts-wqy-zenhei
-          
+
           CHROME_FULL_VERSION=$(google-chrome --version | grep -oP '\d+\.\d+\.\d+\.\d+')
           CHROME_MILESTONE=$(echo "$CHROME_FULL_VERSION" | cut -d'.' -f1)
           echo "Chrome完整版本: $CHROME_FULL_VERSION"
           echo "Chrome里程碑版本: $CHROME_MILESTONE"
-          
-          CHROMEDRIVER_VERSION=""
-          
+
+          CHROMEDRIVER_URL=""
           JSON_DATA=$(curl -sS --connect-timeout 10 --max-time 60 "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json")
           if [ -n "$JSON_DATA" ]; then
-            CHROMEDRIVER_VERSION=$(echo "$JSON_DATA" | jq -r --arg ver "$CHROME_FULL_VERSION" '.versions[] | select(.version == $ver) | .downloads.chromedriver[] | select(.platform == "linux64") | .url' | head -1)
-            if [ -n "$CHROMEDRIVER_VERSION" ]; then
+            CHROMEDRIVER_URL=$(echo "$JSON_DATA" | jq -r --arg ver "$CHROME_FULL_VERSION" '.versions[] | select(.version == $ver) | .downloads.chromedriver[] | select(.platform == "linux64") | .url' | head -1)
+            if [ -n "$CHROMEDRIVER_URL" ] && [ "$CHROMEDRIVER_URL" != "null" ]; then
               echo "找到匹配的ChromeDriver下载链接"
-              curl -sS --connect-timeout 10 --max-time 120 -o /tmp/chromedriver.zip "$CHROMEDRIVER_VERSION"
+              curl -sS --connect-timeout 10 --max-time 120 -o /tmp/chromedriver.zip "$CHROMEDRIVER_URL"
               unzip -o /tmp/chromedriver.zip -d /tmp/
-              sudo mv /tmp/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver 2>/dev/null || sudo mv /tmp/chromedriver /usr/local/bin/chromedriver 2>/dev/null
+              sudo mv /tmp/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver
               sudo chmod +x /usr/local/bin/chromedriver
-              echo "ChromeDriver安装完成: $(chromedriver --version)"
+            else
+              CHROMEDRIVER_URL=""
             fi
           fi
-          
-          if [ -z "$CHROMEDRIVER_VERSION" ]; then
+
+          if [ -z "$CHROMEDRIVER_URL" ]; then
             echo "尝试使用里程碑版本查找..."
             LATEST_VERSION=$(curl -sS --connect-timeout 10 --max-time 60 "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone.json" | jq -r ".milestones.\"$CHROME_MILESTONE\".version" 2>/dev/null)
             if [ -n "$LATEST_VERSION" ] && [ "$LATEST_VERSION" != "null" ]; then
-              echo "里程碑 $CHROME_MILESTONE 最新版本: $LATEST_VERSION"
               DRIVER_URL="https://storage.googleapis.com/chrome-for-testing-public/${LATEST_VERSION}/linux64/chromedriver-linux64.zip"
-              echo "下载URL: $DRIVER_URL"
               curl -sS --connect-timeout 10 --max-time 120 -o /tmp/chromedriver.zip "$DRIVER_URL"
               unzip -o /tmp/chromedriver.zip -d /tmp/
               sudo mv /tmp/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver
               sudo chmod +x /usr/local/bin/chromedriver
-              echo "ChromeDriver安装完成: $(chromedriver --version)"
-            else
-              echo "无法获取ChromeDriver版本，尝试使用系统默认"
-              which chromedriver && chromedriver --version || echo "系统无默认chromedriver"
             fi
           fi
-      
-      - name: 确保temp目录存在
-        if: steps.state.outputs.skip != 'true'
-        run: mkdir -p temp/cookies
+          /usr/local/bin/chromedriver --version
 
-      - name: 恢复Cookie缓存
-        if: steps.state.outputs.skip != 'true'
-        uses: actions/cache/restore@v6
-        with:
-          path: temp/cookies
-          key: rainyun-cookies-${{ steps.hash.outputs.user_hash }}-${{ github.run_id }}
-          restore-keys: |
-            rainyun-cookies-${{ steps.hash.outputs.user_hash }}-
-      
-      - name: 执行签到脚本
-       # 开启debug查看完整过程
+      - name: 执行单账号签到
         id: signin
         if: steps.state.outputs.skip != 'true'
-        # 2026-12 起签到需完成 Cap 的 PoW 计算，无头浏览器下该环节无法完成
-        # （点击 Cap 后始终等不到「已领取」、积分不变），故用 Xvfb 提供虚拟
-        # 显示，让 Chrome 以有头模式运行。HEADLESS=false 与 DISPLAY 配合生效。
+        # 每个矩阵任务独占 runner 与 Xvfb；仅运行最小 cdc_ 兼容清理，不注入指纹/令牌钩子。
         run: xvfb-run -a -s "-screen 0 1280x1024x24" python rainyun.py
         env:
-          # 请在GitHub仓库的Settings > Secrets and variables > Actions中设置这些密钥
           RAINYUN_USER: ${{ secrets.RAINYUN_USER }}
           RAINYUN_PASS: ${{ secrets.RAINYUN_PASS }}
-          # 1. Push+ 微信推送（已配置，保留）
-          PUSH_PLUS_TOKEN: ${{ secrets.PUSH_PLUS_TOKEN }}
-          PUSH_PLUS_USER: ${{ secrets.PUSH_PLUS_USER }}  # 可选：群组编码
+          # Actions 不持久化任何 Cookie，每次独立 runner 走账号密码登录流程。
+          COOKIE_PERSISTENCE: "false"
+          HEADLESS: "false"
+          CLEAN_BROWSER: "true"
+          DEBUG: "false"
+          CHROMEDRIVER_PATH: "/usr/bin/chromedriver"
+          MAX_WORKERS: "1"
+          # 本脚本只执行一次；失败交给全新 runner，不在同环境重放同一 token。
+          MAX_RETRIES: "0"
+          MAX_DELAY: "0"
+          CHECKIN_ACCOUNT_INDEX: ${{ matrix.index }}
+          ACCOUNT_RESULT_PATH: temp/results/result-${{ matrix.index }}.json
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          # 矩阵任务不单独推送，由 report job 在所有账号完成后合并发送一条。
+          NOTIFY_ENABLED: "false"
 
-          # 2. SMTP 邮件推送（重点补充，你已配置 Secrets）
+      - name: 写入已签到跳过结果
+        if: steps.state.outputs.skip == 'true'
+        run: |
+          python ci_accounts.py skipped \
+            --index "${{ matrix.index }}" \
+            --result-path "temp/results/result-${{ matrix.index }}.json"
+
+      - name: 保存本账号签到状态缓存
+        id: savestate
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        if: always() && steps.state.outputs.skip != 'true' && hashFiles('temp/checkin-state.txt') != ''
+        with:
+          path: temp/checkin-state.txt
+          key: rainyun-account-state-${{ matrix.account_key }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
+
+      - name: 上传本账号结果
+        if: always() && hashFiles('temp/results/result-*.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rainyun-result-${{ matrix.index }}
+          path: temp/results/result-${{ matrix.index }}.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: 清理临时文件
+        if: always()
+        run: rm -rf temp
+
+  # 汇总所有矩阵产物：缺失、损坏或序号不匹配的结果都按失败处理，输出明确的失败序号。
+  collect:
+    name: 汇总账号结果
+    needs: [prepare, sign-in]
+    if: ${{ always() && !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.account_count != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      failed_count: ${{ steps.aggregate.outputs.failed_count }}
+      success_count: ${{ steps.aggregate.outputs.success_count }}
+      failed_indexes: ${{ steps.aggregate.outputs.failed_indexes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: 设置Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.15'
+
+      - name: 下载各账号结果
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: true
+        with:
+          pattern: rainyun-result-*
+          path: temp/results
+          merge-multiple: true
+
+      - name: 聚合账号结果
+        id: aggregate
+        run: |
+          python ci_accounts.py aggregate \
+            --results-dir temp/results \
+            --expected-indexes "${{ needs.prepare.outputs.account_indexes }}" \
+            --summary-path temp/summary.json \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: 上传汇总结果
+        if: always() && hashFiles('temp/summary.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rainyun-summary
+          path: temp/summary.json
+          retention-days: 1
+          if-no-files-found: error
+
+  # 所有账号完成后由单一 report 作业决定是否推送一条合并结果；账号失败或汇总/通知自身失败都会使运行失败。
+  report:
+    name: 汇总通知
+    needs: [prepare, collect]
+    if: ${{ always() && !cancelled() && needs.prepare.result == 'success' && needs.collect.result != 'skipped' && needs.collect.result != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: 设置Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.15'
+
+      - name: 安装通知依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install "requests~=2.32.4"
+
+      - name: 下载汇总结果
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: rainyun-summary
+          path: temp
+
+      - name: 发送合并通知
+        env:
+          PUSH_PLUS_TOKEN: ${{ secrets.PUSH_PLUS_TOKEN }}
+          PUSH_PLUS_USER: ${{ secrets.PUSH_PLUS_USER }}
           SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
           SMTP_SSL: ${{ secrets.SMTP_SSL }}
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           SMTP_NAME: ${{ secrets.SMTP_NAME }}
-
-          # 3. Bark（iOS 推送）- 可选配置
-          BARK_PUSH: ${{ secrets.BARK_PUSH }}  # 设备码或完整 URL
-
-          # 4. 钉钉机器人推送 - 可选配置
+          BARK_PUSH: ${{ secrets.BARK_PUSH }}
           DD_BOT_SECRET: ${{ secrets.DD_BOT_SECRET }}
           DD_BOT_TOKEN: ${{ secrets.DD_BOT_TOKEN }}
-
-          # 5. 飞书机器人推送 - 可选配置
-          FSKEY: ${{ secrets.FSKEY }}  # 飞书 Webhook 密钥
-
-          # 6. Telegram 机器人推送 - 可选配置
+          FSKEY: ${{ secrets.FSKEY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_USER_ID: ${{ secrets.TG_USER_ID }}
-
-          # 7. Server 酱推送 - 可选配置
-          PUSH_KEY: ${{ secrets.PUSH_KEY }}  # Server 酱密钥（兼容旧版/Turbo版）
-          
-          # 有头模式：由 xvfb-run 提供 DISPLAY，需显式关闭无头
-          HEADLESS: "false"
-          # 关闭 stealth/指纹注入：注入后 Cap 的 PoW 无法完成，签到停在验证环节
-          CLEAN_BROWSER: "true"
-          # 启用调试日志
-          DEBUG: "false"
-          # 确保使用系统路径中的ChromeDriver
-          CHROMEDRIVER_PATH: "chromedriver"
-          # 最大并发线程数（默认2）
-          MAX_WORKERS: "2"
-          # 最大重试次数（修复前该值未被代码读取而实际走默认 2；现生效，设 2 保持原有 3 次尝试的行为不变）
-          MAX_RETRIES: "2"
-          # 仅执行第 N 个账号（1 起，留空=全部）。手动触发时可填 1 先跑通单账号
-          CHECKIN_ACCOUNT_INDEX: ${{ inputs.account_index }}
-
-          # 通知上下文：让每次推送能看清是哪一次运行（时间/触发方式/日志链接）
+          PUSH_KEY: ${{ secrets.PUSH_KEY }}
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TRIGGER_EVENT: ${{ github.event_name }}
-          # 定时任务恒为 true；手动触发时由 notify 输入决定（验证可关闭）
           NOTIFY_ENABLED: ${{ github.event_name == 'schedule' && 'true' || inputs.notify }}
-      
-      - name: 保存Cookie缓存
-        id: savecookie
-        uses: actions/cache/save@v6
-        if: always() && hashFiles('temp/cookies/**') != ''
-        with:
-          path: temp/cookies
-          key: rainyun-cookies-${{ steps.hash.outputs.user_hash }}-${{ github.run_id }}
+          NOTIFY_ONLY_FAILURE: ${{ vars.NOTIFY_ONLY_FAILURE || 'false' }}
+          HITOKOTO: ${{ vars.HITOKOTO || 'true' }}
+        run: python ci_accounts.py report --summary-path temp/summary.json
 
-      # 签到脚本仅在全部账号成功时写入当天日期；失败则保留旧日期，下个时段继续重试
-      - name: 保存签到状态缓存
-        # always()：脚本可能因通知渠道失败以非零退出，但当日签到已成功并写入状态，
-        # 不保存会导致下个时段重复执行浏览器与登录流程
-        if: always() && steps.state.outputs.skip != 'true' && hashFiles('temp/checkin-state.txt') != ''
-        uses: actions/cache/save@v6
-        with:
-          path: temp/checkin-state.txt
-          key: rainyun-state-${{ steps.hash.outputs.user_hash }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
-
-      # 仅在本次缓存已成功保存后才清理旧缓存。
-      # 原实现把清理放在签到之前：若本次运行未能保存新缓存（例如脚本在保存 cookie 前失败），
-      # 旧缓存已被删除，导致下次运行无 cookie 可用、必须重新登录并可能触发验证码。
-      - name: 清理旧Cookie缓存
-        if: always() && steps.savecookie.outcome == 'success'
-        run: |
-          # 列出所有匹配的缓存，删除旧的，只保留最新的
-          gh cache list --key "rainyun-cookies-${{ steps.hash.outputs.user_hash }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
-          # 状态缓存同理：只保留最新一条，避免每天多次运行累积条目
-          gh cache list --key "rainyun-state-${{ steps.hash.outputs.user_hash }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
-        env:
-          GH_TOKEN: ${{ github.token }}
-
-      - name: 清理临时文件
-        run: rm -rf temp
-        if: always()  # 即使前面步骤失败也执行清理
-
-      # 兜底失败通知：保证每轮运行最多只发一条通知，与脚本内部通知互斥、不重复。
-      # - 签到脚本正常执行完（success）时，结果汇总已由脚本内部 notify 发出，此处不再发送；
-      # - 失败发生在签到脚本之前（环境/Python 版本/依赖安装）或脚本自身崩溃时，脚本内部的
-      #   notify 不会触发，若无此处兜底用户将收不到任何提示。
-      # 使用纯 shell + curl，不依赖 Python 与第三方库，确保早期失败也能推送。
-      - name: 失败通知
-        if: failure() && steps.signin.outcome != 'success'
+      # 仅在 report job 自身失败（依赖安装、产物缺失或通知全部失败）时兜底。
+      # 使用纯 shell + curl，不依赖 Python 与第三方库。
+      - name: 通知失败兜底
+        if: failure()
         env:
           PUSH_KEY: ${{ secrets.PUSH_KEY }}
           BARK_PUSH: ${{ secrets.BARK_PUSH }}
@@ -359,9 +408,6 @@ jobs:
           TRIGGER_EVENT: ${{ github.event_name }}
           NOTIFY_ENABLED: ${{ github.event_name == 'schedule' && 'true' || inputs.notify }}
         run: |
-          # 原实现只认 PUSH_KEY（Server 酱），导致只用 Bark/飞书的用户
-          # 在「签到脚本根本没启动」这类环境失败时完全收不到告警。
-          # 现支持三种纯 curl 渠道，任一配置成功即算送达。
           if [ -z "$PUSH_KEY" ] && [ -z "$BARK_PUSH" ] && [ -z "$FSKEY" ]; then
             echo "未配置任何兜底通知渠道（PUSH_KEY / BARK_PUSH / FSKEY），跳过失败通知"
             exit 0
@@ -370,9 +416,8 @@ jobs:
             echo "已按输入关闭通知，跳过失败通知"
             exit 0
           fi
-          # 脚本已经发出结果通知（成功或失败汇总）时不再补发，避免一天收到多条
           if [ -f ".notify_sent" ]; then
-            echo "签到脚本已发出结果通知，跳过兜底通知"
+            echo "合并通知已发出，跳过兜底通知"
             exit 0
           fi
 
@@ -383,8 +428,7 @@ jobs:
           esac
 
           TITLE="❌ 雨云签到运行失败"
-          DESP="仓库: ${REPO}"$'\n'"时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M') (北京时间)"$'\n'"触发: ${TRIGGER_DESC}"$'\n'"结果: 运行失败，签到可能未执行，请查看日志"$'\n'"链接: ${RUN_URL}"
-
+          DESP="仓库: ${REPO}"$'\n'"时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M') (北京时间)"$'\n'"触发: ${TRIGGER_DESC}"$'\n'"结果: 汇总或通知步骤失败，请查看日志"$'\n'"链接: ${RUN_URL}"
           SENT=0
 
           # ---- Server 酱（兼容 Turbo 前缀 sctpNNNNt 与旧版 token）----
@@ -395,7 +439,6 @@ jobs:
               URL="https://sctapi.ftqq.com/${PUSH_KEY}.send"
             fi
             echo "正在发送失败通知到 Server 酱..."
-            # 必须设超时：端点接受连接后若不返回响应，裸 curl 会阻塞到 job 超时
             RESP=$(curl -s --connect-timeout 10 --max-time 30 -X POST "$URL" \
               --data-urlencode "title=${TITLE}" \
               --data-urlencode "desp=${DESP}") || RESP=""
@@ -410,17 +453,20 @@ jobs:
           if [ -n "$BARK_PUSH" ]; then
             BARK_URL="$BARK_PUSH"
             case "$BARK_URL" in
-              http*) ;;
+              https://*) ;;
+              http://*) echo "Bark 仅允许 HTTPS，跳过"; BARK_URL="" ;;
               *) BARK_URL="https://api.day.app/${BARK_PUSH}" ;;
             esac
-            echo "正在发送失败通知到 Bark..."
-            PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" \
-              '{title:$t, body:$b, group:"雨云签到"}')
-            if curl -s --connect-timeout 10 --max-time 30 -X POST "$BARK_URL" \
-                 -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
-              SENT=1
-            else
-              echo "Bark 推送失败"
+            if [ -n "$BARK_URL" ]; then
+              echo "正在发送失败通知到 Bark..."
+              PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" \
+                '{title:$t, body:$b, group:"雨云签到"}')
+              if curl -s --connect-timeout 10 --max-time 30 -X POST "$BARK_URL" \
+                   -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
+                SENT=1
+              else
+                echo "Bark 推送失败"
+              fi
             fi
           fi
 
@@ -445,13 +491,114 @@ jobs:
             echo "所有兜底通知渠道均发送失败（不影响工作流结论）"
           fi
 
-  keepalive:
-    name: Keepalive Workflow
-    if: ${{ always() }}
-    needs: sign-in
+  # 只把失败账号序号交给一次新的 workflow_dispatch；每个失败账号仍在全新 runner 上执行。
+  retry:
+    name: 失败补跑
+    needs: [prepare, collect]
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.outputs.account_count != '' &&
+      needs.collect.outputs.failed_count != '' &&
+      needs.collect.outputs.failed_count != '0' &&
+      needs.collect.outputs.failed_indexes != '' &&
+      github.event.inputs.is_retry != 'true' &&
+      (github.event_name == 'schedule' || github.event.inputs.notify == 'true')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: read
       actions: write
+      contents: read
     steps:
-      - uses: liskin/gh-workflow-keepalive@v1
+      # 留出间隔让上一轮的外部会话状态释放，并确保最终状态进入全新 runner。
+      - name: 等待 5 分钟
+        run: sleep 300
+
+      - name: 触发全新失败补跑
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETRY_INDEXES: ${{ needs.collect.outputs.failed_indexes }}
+        run: |
+          gh workflow run rainyun-sign.yml --repo "${{ github.repository }}" --ref main -f retry_indexes="${RETRY_INDEXES}" -f notify=true -f is_retry=true
+
+  # 覆盖 prepare、测试通知失败或 collect/retry 早期失败的缺口；正常账号失败由 report 发送。
+  early-failure-notify:
+    name: 早期失败通知
+    needs: [test, prepare, sign-in, collect, report, retry]
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name == 'schedule' || inputs.notify == true) &&
+      (
+        (needs.test.result == 'failure' && needs.test.outputs.notified != 'success') ||
+        needs.prepare.result == 'failure' ||
+        (needs.collect.result == 'failure' && needs.collect.outputs.failed_count == '') ||
+        needs.retry.result == 'failure'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 通过纯 curl 发送早期失败告警
+        env:
+          PUSH_KEY: ${{ secrets.PUSH_KEY }}
+          BARK_PUSH: ${{ secrets.BARK_PUSH }}
+          FSKEY: ${{ secrets.FSKEY }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+        run: |
+          if [ -z "$PUSH_KEY" ] && [ -z "$BARK_PUSH" ] && [ -z "$FSKEY" ]; then
+            echo "未配置 Server 酱、Bark 或飞书告警渠道，跳过早期失败通知"
+            exit 0
+          fi
+
+          case "$TRIGGER_EVENT" in
+            schedule) TRIGGER_DESC="定时任务" ;;
+            workflow_dispatch) TRIGGER_DESC="手动触发" ;;
+            *) TRIGGER_DESC="${TRIGGER_EVENT:-未知}" ;;
+          esac
+          TITLE="❌ 雨云签到运行异常"
+          DESP="仓库: ${REPO}"$'\n'"时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M') (北京时间)"$'\n'"触发: ${TRIGGER_DESC}"$'\n'"结果: 测试、矩阵准备、结果汇总或补跑阶段失败，请查看日志"$'\n'"链接: ${RUN_URL}"
+          SENT=0
+          if [ -n "$PUSH_KEY" ]; then
+            if [[ "$PUSH_KEY" =~ ^sctp([0-9]+)t ]]; then
+              URL="https://${BASH_REMATCH[1]}.push.ft07.com/send/${PUSH_KEY}.send"
+            else
+              URL="https://sctapi.ftqq.com/${PUSH_KEY}.send"
+            fi
+            RESP=$(curl -s --connect-timeout 10 --max-time 30 -X POST "$URL" \
+              --data-urlencode "title=${TITLE}" \
+              --data-urlencode "desp=${DESP}") || RESP=""
+            if echo "$RESP" | grep -qE '"(errno|code)":[[:space:]]*0'; then
+              SENT=1
+            fi
+          fi
+          if [ -n "$BARK_PUSH" ]; then
+            BARK_URL="$BARK_PUSH"
+            case "$BARK_URL" in
+              https://*) ;;
+              http://*) echo "Bark 仅允许 HTTPS，跳过"; BARK_URL="" ;;
+              *) BARK_URL="https://api.day.app/${BARK_PUSH}" ;;
+            esac
+            if [ -n "$BARK_URL" ]; then
+              PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" \
+                '{title:$t, body:$b, group:"雨云签到"}')
+              if curl -s --connect-timeout 10 --max-time 30 -X POST "$BARK_URL" \
+                   -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
+                SENT=1
+              fi
+            fi
+          fi
+          if [ -n "$FSKEY" ]; then
+            PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" \
+              '{msg_type:"text", content:{text:($t + "\n" + $b)}}')
+            if curl -s --connect-timeout 10 --max-time 30 -X POST \
+                 "https://open.feishu.cn/open-apis/bot/v2/hook/${FSKEY}" \
+                 -H 'Content-Type: application/json' -d "$PAYLOAD" \
+                 | grep -qE '"(StatusCode|code)":[[:space:]]*0'; then
+              SENT=1
+            fi
+          fi
+          if [ "$SENT" -eq 1 ]; then
+            echo "早期失败告警已送达"
+          else
+            echo "早期失败告警未送达，请检查配置或日志"
+          fi

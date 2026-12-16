@@ -6,9 +6,16 @@ import sys
 import threading
 import json
 import hashlib
+import hmac
+import http.client
+import ipaddress
 import re
+import shutil
+import socket
+import ssl
 import subprocess
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urljoin, urlsplit
 
 # 模块级 logger：原先仅在 __main__ 中赋值，模块级函数引用会导致 NameError，
 # 也使本模块无法被导入复用或测试（实测 parse_accounts() 即触发 NameError）
@@ -20,6 +27,7 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMP_DIR = os.path.join(BASE_DIR, "temp")
 COOKIE_DIR = os.path.join(TEMP_DIR, "cookies")
+COOKIE_KEY_PATH = os.path.join(TEMP_DIR, "cookie.key")
 NOTIFY_MARKER = os.path.join(BASE_DIR, ".notify_sent")
 
 def _safe_int_value(value, default, name="", min_value=None):
@@ -66,6 +74,29 @@ def write_checkin_state(date_str, path=None):
         return True
     except Exception as state_error:
         logger.warning(f"写入签到状态失败: {state_error}")
+        return False
+
+
+def write_account_result(path, payload):
+    """原子写入本账号执行结果供 CI 汇总；失败只告警，不改变签到结论。"""
+    if not path:
+        return False
+    temp_path = f"{path}.{os.getpid()}.tmp"
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        os.replace(temp_path, path)
+        return True
+    except Exception as result_error:
+        logger.warning(f"写入账号结果文件失败: {type(result_error).__name__}")
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
         return False
 
 
@@ -167,7 +198,7 @@ def setup_sigchld_handler():
     def sigchld_handler(signum, frame):
         while True:
             try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
+                pid, _status = os.waitpid(-1, os.WNOHANG)
                 if pid == 0:
                     break
             except ChildProcessError:
@@ -180,6 +211,7 @@ def setup_sigchld_handler():
         logger.info("已设置子进程自动回收机制")
 
 def cleanup_zombie_processes():
+    """历史函数名；仅扫描并告警 chrome/chromedriver 僵尸进程，不强制终止。"""
     try:
         if os.name == 'posix':
             try:
@@ -221,125 +253,28 @@ def mask_username(username: str) -> str:
         return f"{username[0]}***"
     return f"{username[:3]}***{username[-3:]}"
 
-def get_random_user_agent(account_id: str) -> str:
-    import datetime
-    base_date = datetime.date(2022, 3, 29)
-    base_version = 100
-    days_diff = (datetime.date.today() - base_date).days
-    current_ver = base_version + (days_diff // 32)
-    
-    # 注意：以下 UA 固定为 Windows 平台。Linux 下运行时 UA 与真实平台不一致，
-    # 但当前 Cap 未对此做校验，且现有签到流程已实测通过；改动 UA 需重新验证
-    # 签到成功率，故暂不调整，避免为「更正确」而引入漏签风险。
-    user_agents = [
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver}.0.0.0 Safari/537.36",
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver-1}.0.0.0 Safari/537.36",
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver-2}.0.0.0 Safari/537.36",
-    ]
-    
-    account_hash = hashlib.sha256(account_id.encode()).hexdigest()
-    seed = int(account_hash[:8], 16)
-    rng = random.Random(seed)
-    return rng.choice(user_agents)
+def resolve_chromedriver_path(configured="", exists=None, which=None):
+    """按显式路径/命令名、优先系统目录的顺序解析 ChromeDriver。
 
-def generate_fingerprint_script(account_id: str):
-    account_hash = hashlib.sha256(account_id.encode()).hexdigest()
-    seed = int(account_hash[:8], 16)
-    rng = random.Random(seed)
-    
-    webgl_vendors = [
-        ("Intel Inc.", "Intel Iris Xe Graphics"),
-        ("Intel Inc.", "Intel UHD Graphics 770"),
-        ("NVIDIA Corporation", "NVIDIA GeForce RTX 4070/PCIe/SSE2"),
-        ("NVIDIA Corporation", "NVIDIA GeForce RTX 3060/PCIe/SSE2"),
-        ("AMD", "AMD Radeon RX 7800 XT"),
-    ]
-    vendor, renderer = rng.choice(webgl_vendors)
-    
-    hardware_concurrency = rng.choice([4, 6, 8, 12, 16])
-    device_memory = rng.choice([8, 16, 32])
-    languages = [["zh-CN", "zh"], ["zh-CN", "en-US"]]
-    language = rng.choice(languages)
-    canvas_noise_seed = rng.randint(1, 1000000)
-    audio_noise = rng.uniform(0.00001, 0.0001)
-    plugins_length = rng.randint(0, 5)
-    
-    fingerprint_script = f"""
-    (function() {{
-        'use strict';
-        
-        const getParameterProxyHandler = {{
-            apply: function(target, thisArg, args) {{
-                const param = args[0];
-                if (param === 37445) return '{vendor}';
-                if (param === 37446) return '{renderer}';
-                return Reflect.apply(target, thisArg, args);
-            }}
-        }};
-        
-        try {{
-            const originalGetParameter = WebGLRenderingContext.prototype.getParameter;
-            WebGLRenderingContext.prototype.getParameter = new Proxy(originalGetParameter, getParameterProxyHandler);
-        }} catch(e) {{}}
-        
-        try {{
-            const originalGetParameter2 = WebGL2RenderingContext.prototype.getParameter;
-            WebGL2RenderingContext.prototype.getParameter = new Proxy(originalGetParameter2, getParameterProxyHandler);
-        }} catch(e) {{}}
-        
-        const noiseSeed = {canvas_noise_seed};
-        function seededRandom(seed) {{
-            const x = Math.sin(seed) * 10000;
-            return x - Math.floor(x);
-        }}
-        
-        const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
-        HTMLCanvasElement.prototype.toDataURL = function(type, quality) {{
-            const canvas = this;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {{
-                const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                const data = imageData.data;
-                for (let i = 0; i < data.length; i += 4) {{
-                    if (seededRandom(noiseSeed + i) < 0.01) {{
-                        data[i] = data[i] ^ 1;
-                        data[i+1] = data[i+1] ^ 1;
-                    }}
-                }}
-                ctx.putImageData(imageData, 0, 0);
-            }}
-            return originalToDataURL.apply(this, arguments);
-        }};
-        
-        const audioNoise = {audio_noise};
-        if (window.OfflineAudioContext) {{
-            const originalGetChannelData = AudioBuffer.prototype.getChannelData;
-            AudioBuffer.prototype.getChannelData = function(channel) {{
-                const result = originalGetChannelData.call(this, channel);
-                for (let i = 0; i < result.length; i += 100) {{
-                    const noise = Math.sin({canvas_noise_seed} + i) * audioNoise;
-                    result[i] = result[i] + noise;
-                }}
-                return result;
-            }};
-        }}
-        
-        Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => {hardware_concurrency} }});
-        Object.defineProperty(navigator, 'deviceMemory', {{ get: () => {device_memory} }});
-        Object.defineProperty(navigator, 'languages', {{ get: () => {language} }});
-        Object.defineProperty(navigator, 'language', {{ get: () => '{language[0]}' }});
-        Object.defineProperty(navigator, 'plugins', {{
-            get: () => {{
-                return {{ length: {plugins_length}, item: () => null, namedItem: () => null, refresh: () => {{}}, [Symbol.iterator]: function* () {{}} }};
-            }}
-        }});
-        Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }});
-        window.chrome = {{ runtime: {{}}, loadTimes: function() {{}}, csi: function() {{}}, app: {{}} }};
-    }})();
+    配置绝对路径时直接验证；配置命令名时经 PATH 解析，不能仅用 os.path.exists
+    把命令名误判为不存在。都不可用时返回空串，交由 Selenium Manager。
     """
-    return fingerprint_script
+    exists = exists or os.path.isfile
+    which = which or shutil.which
+    configured = (configured or "").strip()
+    if configured:
+        if exists(configured):
+            return configured
+        resolved = which(configured)
+        if resolved:
+            return resolved
+    for candidate in ("/usr/local/bin/chromedriver", "/usr/bin/chromedriver"):
+        if exists(candidate):
+            return candidate
+    return ""
 
-def init_selenium(account_id: str, proxy: str = None):
+
+def init_selenium():
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
     Options = modules['Options']
@@ -367,39 +302,28 @@ def init_selenium(account_id: str, proxy: str = None):
     ops.add_argument("--disable-renderer-backgrounding")
     ops.add_argument("--disable-features=CalculateNativeWinOcclusion")
     
-    if proxy:
-        ops.add_argument(f"--proxy-server=http://{proxy}")
-        logger.info(f"浏览器已配置代理: {proxy}")
-    
-    # 干净浏览器模式下不注入伪造 UA：
-    # 原 UA 由日期推算（2026 年约 Chrome 131），而 runner 实际 Chrome 已达 158，
-    # UA 与 navigator.userAgentData 互相矛盾，Cap 会判定环境被篡改（natives_tampered），
-    # 表现为「点得到验证按钮但 PoW 永不完成」。原生 UA 与真实内核一致才可通过。
-    clean_browser = os.getenv("CLEAN_BROWSER", "true").strip().lower() not in ("0", "false", "no")
-    if not clean_browser:
-        user_agent = get_random_user_agent(account_id)
-        ops.add_argument(f"--user-agent={user_agent}")
-        logger.info(f"使用 User-Agent: {user_agent[:50]}...")
-    else:
-        logger.info("干净浏览器模式：使用 Chrome 原生 User-Agent")
-    
+    # 不伪造 UA，也不注入 stealth/指纹脚本。旧 CLEAN_BROWSER=false 的伪装分支
+    # 已移除；仅保留 run_checkin 中清理 Selenium cdc_ 标记的最小兼容脚本。
+    if os.getenv("CLEAN_BROWSER", "true").strip().lower() in ("0", "false", "no"):
+        logger.warning("CLEAN_BROWSER=false 已废弃：仍使用原生 UA 且不注入指纹/令牌钩子")
+    logger.info("浏览器环境：使用 Chrome 原生 User-Agent，不伪装指纹或改写网络方法")
+
     if debug:
         ops.add_experimental_option("detach", True)
     
     # 窗口必须严格小于 Xvfb 屏幕（工作流为 1280x1024）：
-    # Cap 会校验 window_exceeds_screen，窗口超出虚拟屏幕时 redeem 会被服务端
-    # 拒绝（403），表现为 PoW 已完成却始终领不到奖励。宽度刻意留 20px 余量，
-    # 避免依赖「相等不算超出」这一隐含假设。
-    _clean_env = os.getenv("CLEAN_BROWSER", "true").strip().lower() not in ("0", "false", "no")
-    _window_size = "1260,900" if _clean_env else "1920,1080"
+    # Cap 会校验 window_exceeds_screen，窗口超出虚拟屏幕时 redeem 会失败。
+    _window_size = "1260,900"
     ops.add_argument(f"--window-size={_window_size}")
-    logger.info(f"窗口尺寸: {_window_size.replace(',', 'x')}"
-                f"{'（干净模式需小于 Xvfb 屏幕 1280x1024）' if _clean_env else ''}")
+    logger.info(f"窗口尺寸: {_window_size.replace(',', 'x')}（需小于 Xvfb 屏幕 1280x1024）")
 
     # 采集浏览器 console 日志：Cap 的 PoW 失败会以 error 事件/console 错误暴露，
     # 此前只能看到「等不到已领取」，无法判断是选择器失配还是 PoW 真正失败
     try:
-        ops.set_capability("goog:loggingPrefs", {"browser": "ALL"})
+        # browser：页面 console 报错；performance：网络事件，用于记录 Cap redeem
+        # 与签到接口的响应状态——这两处是「solve 已成功但领取没生效」的判定关键，
+        # 只看 console 会漏掉（请求成功时不产生 console 输出）
+        ops.set_capability("goog:loggingPrefs", {"browser": "ALL", "performance": "ALL"})
     except Exception:
         pass
     
@@ -420,15 +344,13 @@ def init_selenium(account_id: str, proxy: str = None):
         else:
             logger.info(f"使用有头模式运行（DISPLAY={os.environ.get('DISPLAY')}）")
         ops.add_argument("--disable-gpu")
-        # 优先使用工作流配置/安装的路径（CHROMEDRIVER_PATH，原为死配置未被读取），
-        # 其次 Docker 镜像内置路径，均不存在时由 Selenium Manager 自动管理
-        chromedriver_path = os.getenv("CHROMEDRIVER_PATH", "") or "/usr/local/bin/chromedriver"
-        if os.path.exists(chromedriver_path):
-            logger.info(f"使用指定 ChromeDriver: {chromedriver_path}")
-            service = Service(chromedriver_path)
-        elif os.path.exists("/usr/bin/chromedriver"):
-            logger.info("使用 Docker 镜像的 ChromeDriver: /usr/bin/chromedriver")
-            service = Service("/usr/bin/chromedriver")
+        # 优先使用工作流配置的绝对路径；若配置的是命令名则解析 PATH。
+        # 最后才回退系统路径与 Selenium Manager，避免忽略已安装的匹配驱动。
+        resolved_driver = resolve_chromedriver_path(
+            os.getenv("CHROMEDRIVER_PATH", ""))
+        if resolved_driver:
+            logger.info(f"使用 ChromeDriver: {resolved_driver}")
+            service = Service(resolved_driver)
         else:
             logger.info("使用 Selenium Manager 自动管理 ChromeDriver")
             service = Service()
@@ -439,7 +361,15 @@ def init_selenium(account_id: str, proxy: str = None):
         if os.getenv("HEADLESS", "false").strip().lower() in ("1", "true", "yes"):
             ops.add_argument("--headless")
             logger.info("按 HEADLESS 配置启用无头模式")
-        service = Service()
+        # 非 Linux 同样尊重显式配置的驱动路径或命令名；未配置时交给 Manager。
+        resolved_driver = resolve_chromedriver_path(
+            os.getenv("CHROMEDRIVER_PATH", ""))
+        if resolved_driver:
+            logger.info(f"使用 ChromeDriver: {resolved_driver}")
+            service = Service(resolved_driver)
+        else:
+            logger.info("使用 Selenium Manager 自动管理 ChromeDriver")
+            service = Service()
         driver = webdriver.Chrome(service=service, options=ops)
 
     # 页面加载超时：避免 driver.get 在页面挂起时长时间阻塞（Chromium 默认可达 300 秒）
@@ -486,10 +416,7 @@ def dismiss_modal_confirm(driver, timeout):
 
 def wait_captcha_or_modal(driver, timeout):
     modules = import_selenium_modules()
-    WebDriverWait = modules['WebDriverWait']
-    EC = modules['EC']
     By = modules['By']
-    TimeoutException = modules['TimeoutException']
 
     def find_visible_tcaptcha_iframe():
         try:
@@ -536,7 +463,147 @@ NEW_STATUS_CSS = ".daily-check-in__status"
 # 弹窗标题：绑定缺失等前置条件只在这里体现（如「签到前需完成绑定」），
 # 而 __status 往往仍显示副标题「每天可任选一种奖励」，仅看状态无法区分
 NEW_TITLE_CSS = ".daily-check-in__title"
-NEW_CLAIM_KEYWORD = "去签到"
+
+# 2026-12 实测：同一 runner 后续账号的 redeem 可能返回成功，但前端签到请求
+# 仍拿到 HTTP 400（兜底响应 code=10004 验证码校验失败）。因此不再向页面注入
+# fetch 钩子或重放同一个 token：独立账号由全新 runner 执行，失败后交由 CI 补跑。
+# 这里只通过 CDP 读取失败响应体，既不增加页面全局属性，也不记录 token 原文。
+_SENSITIVE_FIELD_RE = re.compile(
+    r"token|session|cookie|pass(?:word)?|secret|authorization", re.IGNORECASE)
+_SENSITIVE_TEXT_RE = re.compile(
+    r"(?i)((?:cap_)?token|session|cookie|password|secret|authorization)"
+    r"(\s*[=:]\s*)(\"[^\"]*\"|[^\s,;&\"'}]+)")
+_BEARER_TEXT_RE = re.compile(
+    r"(?i)(authorization\s*[:=]\s*bearer\s+)([A-Za-z0-9._~+/=-]+)")
+
+
+def _redact_sensitive_string(value):
+    # 先处理 "Authorization: Bearer <token>"，避免只脱敏 Bearer 一词而漏掉令牌。
+    text = _BEARER_TEXT_RE.sub(r"\1[已脱敏]", str(value))
+    return _SENSITIVE_TEXT_RE.sub(r"\1\2[已脱敏]", text)
+
+
+# Selenium ChromeDriver 会向页面注入 cdc_ / $cdc_ 标记，Cap 会据此判定自动化。
+# 只保留这一项最小的兼容清理：不伪装 UA/指纹，不改写 fetch、Canvas、Audio，
+# 不采集或重放 token。网络响应统一通过 CDP/performance 读取。
+_CDC_CLEANUP_JS = """
+(function () {
+  function clean() {
+    try {
+      Object.keys(window).forEach(function (k) {
+        if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+          try { delete window[k]; } catch (e) {}
+        }
+      });
+    } catch (e) {}
+    try {
+      Object.keys(document).forEach(function (k) {
+        if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+          try { delete document[k]; } catch (e) {}
+        }
+      });
+    } catch (e) {}
+  }
+  clean();
+  setTimeout(clean, 0);
+  setTimeout(clean, 100);
+  setInterval(clean, 500);
+  document.addEventListener('DOMContentLoaded', clean);
+})();
+"""
+
+
+def extract_checkin_api_rejections(performance_entries):
+    """从 performance 日志提取 POST /user/reward/tasks 的 4xx/5xx 响应。
+
+    不依赖页面脚本或 window 属性；GET/OPTIONS 以及其它接口一律忽略。
+    """
+    request_methods = {}
+    rejections = []
+    for entry in performance_entries or []:
+        try:
+            message = entry.get("message") or ""
+            payload = json.loads(message)
+            event = payload.get("message") or {}
+            method = event.get("method")
+            params = event.get("params") or {}
+            request_id = params.get("requestId") or ""
+            if not request_id:
+                continue
+            if method == "Network.requestWillBeSent":
+                request = (params.get("request") or {})
+                request_methods[request_id] = str(request.get("method") or "").upper()
+                continue
+            if method != "Network.responseReceived":
+                continue
+            response = params.get("response") or {}
+            url = str(response.get("url") or "")
+            try:
+                status = int(response.get("status") or 0)
+            except (TypeError, ValueError):
+                continue
+            if status < 400 or "/user/reward/tasks" not in url:
+                continue
+            request_method = request_methods.get(request_id)
+            if request_method and request_method != "POST":
+                continue
+            rejections.append({
+                "request_id": request_id,
+                "status": status,
+                "url": url[:160],
+            })
+        except Exception:
+            continue
+    return rejections
+
+
+def _redact_sensitive_json(value):
+    if isinstance(value, dict):
+        redacted = {}
+        for key, item in value.items():
+            if _SENSITIVE_FIELD_RE.search(str(key)):
+                redacted[key] = "[已脱敏]"
+            else:
+                redacted[key] = _redact_sensitive_json(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_sensitive_json(item) for item in value]
+    if isinstance(value, str):
+        # 错误消息字段常嵌入 "cap_token=..." 或 Bearer 凭据，必须按内容脱敏，
+        # 不能只依赖字段名包含 token/session。
+        return _redact_sensitive_string(value)
+    return value
+
+
+def sanitize_response_snippet(body, max_chars=220):
+    """把响应体压缩为单行诊断文本，并脱敏任何 token/session/cookie 字段。"""
+    if body is None:
+        return ""
+    text = str(body)
+    try:
+        parsed = json.loads(text)
+        text = json.dumps(_redact_sensitive_json(parsed), ensure_ascii=False,
+                          separators=(",", ":"))
+    except (TypeError, ValueError):
+        text = _redact_sensitive_string(text)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    return text[:max_chars]
+
+
+def read_checkin_rejection_body(driver, request_id):
+    """通过 CDP 读取拒绝响应体；失败只返回空字符串，不影响主流程。"""
+    try:
+        response = driver.execute_cdp_cmd(
+            "Network.getResponseBody", {"requestId": request_id}) or {}
+        body = response.get("body") or ""
+        if response.get("base64Encoded"):
+            import base64
+            body = base64.b64decode(body).decode("utf-8", errors="replace")
+        return sanitize_response_snippet(body)
+    except Exception as error:
+        logger.debug(f"读取签到拒绝响应体失败: {type(error).__name__}")
+        return ""
+
 # 匹配「500 积分 / 500分」；负向后顾同时排除数字、逗号与小数点，
 # 避免把「1,500 积分」「1.500 积分」这类其它档位误判为目标奖励
 REWARD_PATTERN = re.compile(r"(?<![\d.,])500\s*(?:积分|分)")
@@ -689,7 +756,8 @@ def locate_checkin_task(driver, timeout=8):
 def pick_reward_button(driver, timeout, logger_adapter):
     """在签到弹窗内选择「500 积分」奖励按钮，返回 (按钮, 是否命中)。
 
-    找不到配置的文案时回退到第一个按钮，避免前端再改文案就整段漏签。
+    只选择文案匹配的 500 积分档位；没有匹配项时返回 (None, False)。禁止回退
+    点击首个按钮，否则唯一选项是抽奖券时会替用户放弃当日积分。
     """
     modules = import_selenium_modules()
     By = modules['By']
@@ -766,7 +834,7 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
 
     cap-widget 是自定义元素 + open shadow DOM，触发按钮位于 shadowRoot 的
     .captcha-trigger，点击后才开始 PoW 计算；widget 就绪前带 disabled 属性。
-    旧的隐形自动模式没有该按钮，等待结束仍找不到就返回 False，按原流程继续。
+    只读取 DOM 并模拟真实指针移动，不注入事件监听或任何 window 全局属性。
     """
     modules = import_selenium_modules()
     By = modules['By']
@@ -781,23 +849,6 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
         return 'clicked';
     """
     deadline = time.time() + wait_seconds
-    # 注入 solve/error 事件监听：Cap 的失败原因（PoW 超时、校验被拒）只能通过
-    # 组件事件获取，仅看 DOM 状态无法区分「算完了但被拒」与「没算完」
-    try:
-        driver.execute_script("""
-            window.__capEvents = window.__capEvents || [];
-            if (!window.__capDiagInstalled) {
-              window.__capDiagInstalled = true;
-              document.addEventListener('solve', function(e){
-                try { window.__capEvents.push({t:'solve', d:String(JSON.stringify(e.detail||{})).slice(0,160)}); } catch(_) {}
-              }, true);
-              document.addEventListener('error', function(e){
-                try { var d = e.detail||{}; if (d && d.isCap) { window.__capEvents.push({t:'error', c:String(d.code||''), m:String(d.message||'').slice(0,120)}); } } catch(_) {}
-              }, true);
-            }
-        """)
-    except Exception:
-        pass
     # 点击前做少量真实鼠标位移，降低「零位移 JS 点击」被识别为脚本的概率
     _cap_human_move(driver)
     # 提示 Cap 使用 2 个 solver worker：默认可能占满全部核心，
@@ -831,12 +882,6 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
     # 只输出结构属性、不涉及页面文本，符合既有隐私约定。
     # 此前失败只报「等不到已领取」，无法区分是选择器失配还是 PoW 未完成。
     logger_adapter.warning(f"未点击到 Cap 触发按钮（最后状态: {last_state}）")
-    try:
-        events = driver.execute_script(
-            "return JSON.stringify((window.__capEvents || []).slice(-6));")
-        logger_adapter.warning(f"Cap 事件: {events}")
-    except Exception:
-        pass
     try:
         widgets = driver.find_elements(By.CSS_SELECTOR, "cap-widget")
         logger_adapter.warning(f"Cap 诊断: widget 数量={len(widgets)}")
@@ -910,48 +955,164 @@ def dump_page_hints(driver, keywords=("领取", "奖励", "签到", "积分")):
     except Exception as diag_error:
         log.warning(f"页面诊断输出失败: {type(diag_error).__name__}")
 
-def save_cookies(driver, account_id):
-    if not account_id:
-        return
-    os.makedirs(COOKIE_DIR, exist_ok=True)
-    account_hash = hashlib.sha256(account_id.encode()).hexdigest()[:16]
-    cookie_path = os.path.join(COOKIE_DIR, f"{account_hash}.json")
-    tmp_path = None
+def _safe_url_for_log(url):
+    """日志只保留 URL 的协议与主机，去掉路径参数、查询串与用户信息。"""
+    try:
+        parts = urlsplit(str(url or ""))
+        if parts.scheme and parts.hostname:
+            return f"{parts.scheme}://{parts.hostname}/..."
+    except Exception:
+        pass
+    return "[URL已脱敏]"
 
+
+def _sanitize_log_text(text, limit=120):
+    """压缩单行文本并脱敏邮箱、长数字及高熵 token 片段。"""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+    cleaned = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[邮箱已脱敏]", cleaned)
+    cleaned = re.sub(r"\b\d{7,}\b", "[数字已脱敏]", cleaned)
+    cleaned = re.sub(r"[A-Za-z0-9_\-]{24,}", "[令牌已脱敏]", cleaned)
+    return cleaned.strip()[:limit]
+
+
+def _ensure_private_dir(path):
+    os.makedirs(path, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(path, 0o700)
+
+
+def _write_private_bytes(path, data):
+    """以当前用户私有权限原子写入敏感文件，不留下临时明文。"""
+    parent = os.path.dirname(os.path.abspath(path))
+    _ensure_private_dir(parent)
+    temp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = None
+    try:
+        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == "posix":
+            os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+def _cookie_persistence_enabled():
+    return os.getenv("COOKIE_PERSISTENCE", "true").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _cookie_key_material():
+    """读取或生成本地 Cookie 密钥字节；不生成任何明文 Cookie。"""
+    from cryptography.fernet import Fernet
+
+    env_key = os.getenv("COOKIE_ENCRYPTION_KEY", "").strip()
+    if env_key:
+        return env_key.encode("ascii")
+    _ensure_private_dir(os.path.dirname(os.path.abspath(COOKIE_KEY_PATH)))
+    if os.path.exists(COOKIE_KEY_PATH):
+        with open(COOKIE_KEY_PATH, "rb") as key_file:
+            return key_file.read().strip()
+    key = Fernet.generate_key()
+    _write_private_bytes(COOKIE_KEY_PATH, key)
+    return key
+
+
+def _cookie_cipher():
+    """返回 Fernet 认证加密器；Actions 不启用持久化，本地密钥独立存储。"""
+    try:
+        from cryptography.fernet import Fernet
+        return Fernet(_cookie_key_material())
+    except ImportError:
+        logger.warning("缺少 cryptography，跳过 Cookie 持久化，改用密码登录")
+    except Exception:
+        logger.warning("Cookie 密钥无效或初始化失败，跳过 Cookie 持久化")
+    return None
+
+
+def _cookie_path_for(account_id, key_material=None):
+    """文件名使用密钥化 HMAC，防止从公开/共享哈希离线枚举用户名。"""
+    material = key_material or _cookie_key_material()
+    account_hash = hmac.new(
+        material, account_id.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+    return os.path.join(COOKIE_DIR, f"{account_hash}.json")
+
+
+def _write_encrypted_cookies(cipher, cookie_path, cookies):
+    raw = json.dumps(cookies, ensure_ascii=False).encode("utf-8")
+    _write_private_bytes(cookie_path, cipher.encrypt(raw))
+
+
+def save_cookies(driver, account_id):
+    if not account_id or not _cookie_persistence_enabled():
+        return
+    _ensure_private_dir(COOKIE_DIR)
+    cipher = _cookie_cipher()
+    if cipher is None:
+        return
     try:
         cookies = driver.get_cookies()
-        # 先写临时文件再原子替换：配置中用户名重复时，多个并发任务会写同一路径，
-        # 直接用 'w' 打开会互相截断 JSON，导致下次无法加载 Cookie
-        tmp_path = f"{cookie_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            json.dump(cookies, f, ensure_ascii=False)
-        os.replace(tmp_path, cookie_path)
-        logger.info("Cookie 已保存到本地")
+        material = _cookie_key_material()
+        _write_encrypted_cookies(cipher, _cookie_path_for(account_id, material), cookies)
+        logger.info("Cookie 已加密保存到本地")
     except Exception as e:
-        logger.warning(f"保存 Cookie 失败: {type(e).__name__}")
-        try:
-            if tmp_path and os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except Exception:
-            pass
+        logger.warning(f"保存加密 Cookie 失败: {type(e).__name__}")
 
 def load_cookies(driver, account_id):
-    if not account_id:
+    if not account_id or not _cookie_persistence_enabled():
         return False
-    account_hash = hashlib.sha256(account_id.encode()).hexdigest()[:16]
-    cookie_path = os.path.join(COOKIE_DIR, f"{account_hash}.json")
-    
-    if not os.path.exists(cookie_path):
-        logger.info("未找到本地 Cookie，将使用账号密码登录")
+    _ensure_private_dir(COOKIE_DIR)
+    cipher = _cookie_cipher()
+    if cipher is None:
         return False
-    
     try:
-        with open(cookie_path, 'r', encoding='utf-8') as f:
-            cookies = json.load(f)
-        
+        cookie_path = _cookie_path_for(account_id)
+        # 兼容旧版确定性哈希文件名：读取成功后写入新 HMAC 文件并擦除旧文件，
+        # 不让历史明文或旧密文长期残留在目录中。
+        legacy_path = os.path.join(
+            COOKIE_DIR,
+            f"{hashlib.sha256(account_id.encode('utf-8')).hexdigest()[:16]}.json")
+        using_legacy_path = False
+        if not os.path.exists(cookie_path) and os.path.exists(legacy_path):
+            cookie_path = legacy_path
+            using_legacy_path = True
+        if not os.path.exists(cookie_path):
+            logger.info("未找到本地 Cookie，将使用账号密码登录")
+            return False
+        with open(cookie_path, "rb") as handle:
+            raw = handle.read()
+        try:
+            plain = cipher.decrypt(raw)
+            cookies = json.loads(plain.decode("utf-8"))
+        except Exception:
+            # 旧版本明文 JSON 仅允许一次性读取并立即重写为密文，不保留明文。
+            cookies = json.loads(raw.decode("utf-8"))
+            if not isinstance(cookies, list):
+                raise ValueError("invalid legacy cookie cache")
+            _write_encrypted_cookies(cipher, cookie_path, cookies)
+            logger.info("旧版明文 Cookie 已迁移为加密格式")
+        if not isinstance(cookies, list):
+            raise ValueError("invalid cookie cache")
+        if using_legacy_path:
+            target_path = _cookie_path_for(account_id)
+            _write_encrypted_cookies(cipher, target_path, cookies)
+            _write_private_bytes(cookie_path, cipher.encrypt(b"[]"))
+            try:
+                os.remove(cookie_path)
+            except OSError:
+                pass
         driver.get("https://app.rainyun.com/")
         time.sleep(1)
-        
         added = 0
         for cookie in cookies:
             if 'expiry' in cookie:
@@ -961,22 +1122,18 @@ def load_cookies(driver, account_id):
                 added += 1
             except Exception:
                 pass
-
-        # 全部失败时 cookie 文件等于无效：返回 False 让调用方走账号密码登录，
-        # 避免日志谎报「已加载」而实际未登录，误导后续排查
         if added == 0:
             logger.warning("Cookie 文件存在但全部加载失败，将使用账号密码登录")
             return False
-        logger.info(f"已加载本地 Cookie（{added}/{len(cookies)} 条）")
+        logger.info(f"已加载加密 Cookie（{added}/{len(cookies)} 条）")
         return True
     except Exception as e:
-        logger.warning(f"加载 Cookie 失败: {e}")
+        logger.warning(f"加载加密 Cookie 失败（{type(e).__name__}），将使用账号密码登录")
         return False
 
 def process_captcha(driver, wait, attempt=1, max_attempts=5):
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support import expected_conditions as EC
-    from selenium.webdriver.support.wait import WebDriverWait
     from selenium.common.exceptions import TimeoutException
     import ICR
 
@@ -1053,7 +1210,6 @@ def process_captcha(driver, wait, attempt=1, max_attempts=5):
 def download_captcha_img(driver, wait):
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support import expected_conditions as EC
-    from selenium.webdriver.support.wait import WebDriverWait
 
     # 并发安全：原实现把验证码图片写入共享的固定路径 temp/captcha.jpg、temp/sprite.jpg，
     # 且每次先清空 temp 下所有文件。多账号并发时互相覆盖/删除，导致识别到错误图片或
@@ -1066,32 +1222,105 @@ def download_captcha_img(driver, wait):
     slideBg = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="slideBg"]')))
     img1_style = slideBg.get_attribute("style")
     img1_url = get_url_from_style(img1_style)
-    logger.info("开始下载验证码图片(1): " + img1_url)
+    logger.info("开始下载验证码图片(1): " + _safe_url_for_log(img1_url))
     bg_bytes = download_image_bytes(img1_url, user_agent=current_ua)
 
     sprite = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="instruction"]/div/img')))
     img2_url = sprite.get_attribute("src")
-    logger.info("开始下载验证码图片(2): " + img2_url)
+    logger.info("开始下载验证码图片(2): " + _safe_url_for_log(img2_url))
     sprite_bytes = download_image_bytes(img2_url, user_agent=current_ua)
 
     return bg_bytes, sprite_bytes
 
-def download_image_bytes(url, user_agent=None):
-    """下载图片并返回 bytes；不写文件，避免并发账号共用文件名的竞争。"""
-    import requests
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """连接已校验的公网 IP，同时按原域名做 TLS SNI 与证书校验。"""
 
-    headers = {}
-    if user_agent:
-        headers['User-Agent'] = user_agent
+    def __init__(self, hostname, pinned_ip, timeout=10):
+        super().__init__(hostname, 443, timeout=timeout,
+                         context=ssl.create_default_context())
+        self._pinned_ip = pinned_ip
 
+    def connect(self):
+        raw_socket = socket.create_connection((self._pinned_ip, 443), self.timeout)
+        self.sock = self._context.wrap_socket(raw_socket, server_hostname=self.host)
+
+
+def _validate_public_image_url(url):
+    """只允许 Rainyun HTTPS 域名且全部 DNS 答案均为公网地址，返回固定连接 IP。"""
+    parts = urlsplit(str(url or "").strip())
+    if (parts.scheme.lower() != "https" or not parts.hostname
+            or parts.username is not None or parts.password is not None
+            or parts.port not in (None, 443) or parts.fragment):
+        raise ValueError("图片 URL 必须为无凭据的 HTTPS 443 地址")
+    host = parts.hostname.lower().rstrip(".")
+    allowed = {".rainyun.com", "rainyun.com", ".rainyun.cn", "rainyun.cn"}
+    extra = os.getenv("CAPTCHA_IMAGE_HOSTS", "")
+    allowed.update(item.strip().lower().rstrip(".") for item in extra.split(",") if item.strip())
+    if not any(host == item or (item.startswith(".") and host.endswith(item))
+               for item in allowed):
+        raise ValueError("图片域名不在允许列表")
     try:
-        response = requests.get(url, headers=headers, timeout=10)
-        if response.status_code == 200:
-            return response.content
-        logger.error(f"下载图片失败！状态码: {response.status_code}")
-        return None
-    except Exception as e:
-        logger.error(f"下载图片异常: {e}")
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise ValueError("图片域名解析失败") from error
+    addresses = []
+    for info in infos:
+        address = str(info[4][0]).split("%")[0]
+        ip = ipaddress.ip_address(address)
+        if not ip.is_global or ip.is_multicast:
+            raise ValueError("图片域名解析到非公网地址")
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise ValueError("图片域名没有可用地址")
+    return host, addresses[0], parts
+
+
+def _download_public_image(url, user_agent=None):
+    """禁用自动重定向并逐跳校验域名、端口和解析 IP，避免 SSRF/重绑定。"""
+    current_url = str(url or "")
+    for hop in range(4):
+        host, pinned_ip, parts = _validate_public_image_url(current_url)
+        target = parts.path or "/"
+        if parts.query:
+            target += "?" + parts.query
+        headers = {"Host": host}
+        if user_agent:
+            headers["User-Agent"] = user_agent
+        connection = _PinnedHTTPSConnection(host, pinned_ip, timeout=10)
+        try:
+            connection.request("GET", target, headers=headers)
+            response = connection.getresponse()
+            if response.status in (301, 302, 303, 307, 308):
+                location = response.getheader("Location")
+                if not location or hop >= 3:
+                    raise ValueError("图片重定向缺失或次数过多")
+                current_url = urljoin(current_url, location)
+                continue
+            if response.status != 200:
+                raise ValueError(f"图片下载 HTTP {response.status}")
+            chunks = []
+            total = 0
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 5 * 1024 * 1024:
+                    raise ValueError("图片超过 5MB 上限")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            connection.close()
+    raise ValueError("图片重定向次数过多")
+
+
+def download_image_bytes(url, user_agent=None):
+    """通过逐跳 SSRF 防护下载验证码图片；异常只记录类型，不输出签名 URL。"""
+    try:
+        return _download_public_image(url, user_agent=user_agent)
+    except Exception as error:
+        logger.error(f"下载验证码图片受阻或失败: {type(error).__name__}")
         return None
 
 def read_points(driver):
@@ -1135,10 +1364,9 @@ def _staggered_checkin(username, password, delay):
 
 def run_checkin(account_user=None, account_pwd=None):
     modules = import_selenium_modules()
-    webdriver = modules['webdriver']
-    ActionChains = modules['ActionChains']
     By = modules['By']
     EC = modules['EC']
+    WebDriverWait = modules['WebDriverWait']
     WebDriverWait = modules['WebDriverWait']
     TimeoutException = modules['TimeoutException']
     
@@ -1173,55 +1401,16 @@ def run_checkin(account_user=None, account_pwd=None):
                 'already_done': already_done
             }
 
-        logger_adapter.info("初始化 Selenium（账号专属配置）")
-        driver = init_selenium(current_user)
+        logger_adapter.info("初始化独立浏览器环境")
+        driver = init_selenium()
         
-        # Cap 的 PoW 会检测运行环境，注入 stealth/指纹脚本后点击 Cap 始终等不到
-        # 「已领取」（按钮停在「去签到」、积分不动）。参考同类活跃项目做法，
-        # 用 CLEAN_BROWSER=true 关闭注入，配合 Xvfb 有头模式完成 PoW。
-        # 默认走干净模式：Cap 的 PoW 会把 stealth/指纹篡改识别为自动化，
-        # 导致点击 Cap 后始终等不到「已领取」。确需注入时显式设 CLEAN_BROWSER=false。
-        clean_browser = os.getenv("CLEAN_BROWSER", "true").strip().lower() not in ("0", "false", "no")
-        if clean_browser:
-            # 干净模式并非完全不注入：ChromeDriver 会往页面塞 cdc_ / $cdc_ 全局变量，
-            # Cap 会扫描这些标记判定为自动化，必须持续清理。stealth 与指纹脚本则完全跳过。
-            cleanup_js = """
-            (function () {
-              function clean() {
-                try {
-                  Object.keys(window).forEach(function (k) {
-                    if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
-                      try { delete window[k]; } catch (e) {}
-                    }
-                  });
-                } catch (e) {}
-                try {
-                  Object.keys(document).forEach(function (k) {
-                    if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
-                      try { delete document[k]; } catch (e) {}
-                    }
-                  });
-                } catch (e) {}
-              }
-              clean();
-              setTimeout(clean, 0);
-              setTimeout(clean, 100);
-              setInterval(clean, 500);
-              document.addEventListener('DOMContentLoaded', clean);
-            })();
-            """
-            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": cleanup_js})
-            logger_adapter.info("干净浏览器模式：跳过 stealth/指纹脚本，清理 cdc_ 标记")
-        else:
-            # 按脚本所在目录定位，避免工作目录不同导致 FileNotFoundError
-            stealth_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stealth.min.js")
-            with open(stealth_path, mode="r") as f:
-                js = f.read()
-            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
-
-            fingerprint_js = generate_fingerprint_script(current_user)
-            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
-            logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
+        # 仅清理 Selenium 自身注入的 cdc_ 标记；不注入 stealth、指纹、事件监听
+        # 或 fetch 钩子。Cap 会检测这些页面属性，网络诊断只走 CDP/performance。
+        if os.getenv("CLEAN_BROWSER", "true").strip().lower() in ("0", "false", "no"):
+            logger_adapter.warning("CLEAN_BROWSER=false 已废弃：仍按无伪装模式执行")
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument", {"source": _CDC_CLEANUP_JS})
+        logger_adapter.info("启用最小 cdc_ 清理；不注入指纹、事件监听或令牌钩子")
         
         wait = WebDriverWait(driver, timeout)
         
@@ -1339,8 +1528,7 @@ def run_checkin(account_user=None, account_pwd=None):
                 driver.get("https://app.rainyun.com/account/reward/earn")
                 time.sleep(2)
             elif isinstance(login_result, tuple):
-                fail_reason = (f"账号或密码错误（{login_result[1]}），"
-                               f"请检查 Secrets 中的 RAINYUN_USER / RAINYUN_PASS")
+                fail_reason = "账号或密码错误或登录校验未通过，请检查 Secrets 中的 RAINYUN_USER / RAINYUN_PASS"
                 logger_adapter.error(f"登录失败: {fail_reason}")
                 return {
                     'status': False, 'msg': fail_reason, 'points': 0,
@@ -1352,8 +1540,8 @@ def run_checkin(account_user=None, account_pwd=None):
                 current_url = driver.current_url or ""
                 login_form_present = bool(driver.find_elements(By.NAME, 'login-field'))
                 logger_adapter.error(
-                    f"登录超时（30 秒内无跳转也无错误提示），当前页面: {current_url}"
-                    f" | 登录表单仍在: {login_form_present}")
+                    f"登录超时（30 秒内无跳转也无错误提示），当前页面: "
+                    f"{_safe_url_for_log(current_url)} | 登录表单仍在: {login_form_present}")
                 return {
                     'status': False, 'msg': '登录超时（30 秒内无跳转也无错误提示）', 'points': 0,
                     'username': masked_user,
@@ -1373,7 +1561,8 @@ def run_checkin(account_user=None, account_pwd=None):
         
         earn, is_new_ui = locate_checkin_task(driver)
         if earn is None:
-            logger_adapter.error(f"未定位到签到入口，当前 URL: {driver.current_url}")
+            logger_adapter.error(
+                f"未定位到签到入口，当前 URL: {_safe_url_for_log(driver.current_url)}")
             dump_page_hints(driver)
             return {
                 'status': False, 'msg': '未找到签到按钮（页面结构可能已更新）', 'points': 0,
@@ -1429,11 +1618,10 @@ def run_checkin(account_user=None, account_pwd=None):
                 # 2026-11 新版结构：点「每日签到」→ 弹窗内选「500 积分」→ 点 Cap 等 PoW
                 logger_adapter.info("点击每日签到，打开签到弹窗")
                 earn.click()
-                reward, reward_matched = pick_reward_button(driver, 15, logger_adapter)
+                reward, _ = pick_reward_button(driver, 15, logger_adapter)
                 if reward is None:
                     raise TimeoutException("签到弹窗里没有可用的奖励按钮")
-                logger_adapter.info(
-                    f"选择签到奖励: {'500 积分' if reward_matched else '回退首个按钮'}")
+                logger_adapter.info("选择签到奖励: 500 积分")
                 reward.click()
                 click_cap_trigger(driver, 10, logger_adapter)
             else:
@@ -1461,14 +1649,15 @@ def run_checkin(account_user=None, account_pwd=None):
             verify_reason = ""
             seen_toasts = []
             # 新版需要等 Cap PoW 计算与领取生效。实测约 13~35 秒完成，窗口取 120 秒
-            # （约 3.5 倍余量）。工作流超时已放宽到 45 分钟，6 个账号全部卡住时
-            # 3 批并发约需 31 分钟仍在上限内，无需为压缩总时长而牺牲 PoW 变慢的容忍度
+            # （约 3.5 倍余量）。GitHub Actions 每个账号独占 runner，超时 25 分钟；
+            # 拒签时检测到签到 POST 返回 4xx 立即结束，不在同 runner 重放 token。
             poll_deadline = time.time() + (120 if is_new_ui else 8)
             diag_logged = False
             cap_state_logged = False
             while time.time() < poll_deadline:
                 time.sleep(3 if is_new_ui else 2)
                 status_text = ""
+                rejected_status = 0
                 # Cap 组件状态与 console 错误：用于判断 PoW 是否被拒绝/超时
                 if is_new_ui and not cap_state_logged:
                     try:
@@ -1503,15 +1692,37 @@ def run_checkin(account_user=None, account_pwd=None):
                                     k in low for k in ('cap', 'reward', 'redeem', '400', '403', 'error')):
                                 logger_adapter.info(
                                     f"浏览器日志 [{level}]: {msg[:300]}")
-                                # 签到接口 400 的业务含义：按同类实现（多个活跃项目一致），
-                                # 服务端对「每日签到」强制要求 cap_token，缺失时返回
-                                # code=10004。它不是「未绑定」也不是「已签到」，
-                                # 而是人机验证未通过，避免再按绑定方向误判。
-                                if 'reward/tasks' in low and '400' in low:
-                                    logger_adapter.warning(
-                                        "签到接口返回 400：按同类实现对应 code=10004，"
-                                        "表示 cap_token 缺失或无效（人机验证未通过），"
-                                        "并非未绑定或已签到")
+                    except Exception:
+                        pass
+                    # 网络层诊断只读取 performance/CDP：记录状态，遇到签到 POST 4xx/5xx
+                    # 时再按 requestId 读取响应体并脱敏，绝不读取或打印 cap_token。
+                    rejected_status = 0
+                    try:
+                        perf_entries = driver.get_log('performance') or []
+                        for perf in perf_entries:
+                            try:
+                                payload = json.loads(perf.get('message') or '{}')
+                            except Exception:
+                                continue
+                            msg = payload.get('message') or {}
+                            if msg.get('method') != 'Network.responseReceived':
+                                continue
+                            response = (msg.get('params') or {}).get('response') or {}
+                            url = response.get('url') or ''
+                            status = response.get('status')
+                            is_redeem = 'cap.rainyun.cn' in url and 'redeem' in url
+                            is_checkin = 'reward/tasks' in url
+                            if is_redeem or is_checkin:
+                                tag = 'Cap redeem' if is_redeem else '签到接口'
+                                logger_adapter.info(f"网络响应 {tag} [{status}] {url[:110]}")
+                        for rejection in extract_checkin_api_rejections(perf_entries):
+                            rejected_status = rejection['status']
+                            body = read_checkin_rejection_body(
+                                driver, rejection['request_id'])
+                            body_text = f" | 响应: {body}" if body else ""
+                            logger_adapter.warning(
+                                f"签到接口 POST 被拒绝 HTTP {rejected_status}{body_text}；"
+                                "不重放同一 token，先复查页面与积分再决定是否失败")
                     except Exception:
                         pass
                 # 诊断：签到结果通常以 toast 呈现（「签到成功」/「今日已签到」），
@@ -1526,7 +1737,8 @@ def run_checkin(account_user=None, account_pwd=None):
                             if (toast_text and toast_el.is_displayed()
                                     and toast_text not in seen_toasts):
                                 seen_toasts.append(toast_text)
-                                logger_adapter.info(f"页面提示: {toast_text}")
+                                logger_adapter.info(
+                                    f"页面提示: {_sanitize_log_text(toast_text)}")
                     except Exception:
                         continue
                 # Cap PoW 计算完成后，腾讯验证码可能延迟弹出（实测晚于
@@ -1573,8 +1785,10 @@ def run_checkin(account_user=None, account_pwd=None):
                             # 入口显示「去签到」但验证阶段读到「今日已签到」，
                             # 说明该账号在此期间已被（其他会话或手动）领取，
                             # 需同步标记 already_done，否则通知会把「已完成」算成新领取
-                            if "今日已签到" in title_text:
-                                already_done = True
+                        # 已进入点击领取流程并确认完成，属于本轮领取；
+                        # 仅入口初始即为「已完成」才标记 already_done，避免完成通知被误去重。
+                        if "今日已签到" in title_text:
+                            logger_adapter.debug("领取完成后标题显示今日已签到，本轮按新领取记录")
                             verify_reason = f"弹窗标题 [{title_text}] 状态 [{status_text}]"
                             break
                         # 绑定/实名等前置条件只体现在弹窗标题：此时入口按钮可能仍显示
@@ -1630,21 +1844,18 @@ def run_checkin(account_user=None, account_pwd=None):
                             f"入口: [{(text_after or '')[:40]}]")
                 except Exception as verify_error:
                     verify_reason = f"校验异常: {type(verify_error).__name__}"
+                if rejected_status:
+                    verify_reason = (
+                        f"签到接口 POST 被拒绝 HTTP {rejected_status}，页面仍未确认完成")
+                    break
 
             if not verified:
                 # 新版按钮有「已完成」状态，今日已签到会在上面的 done 分支处理；
                 # 走到这里说明点了「去签到」却没等到「已领取 / 已完成」。
                 # 此时不能当作成功：否则会写入当日状态、后续运行全部跳过，
-                # 真正的未领取被永久掩盖。返回失败交由重试机制处理。
+                # 真正的未领取被永久掩盖。返回失败交由 CI 全新 runner 补跑。
                 logger_adapter.warning(f"点击后未能确认签到生效（{verify_reason}）")
-                # 输出 Cap 事件：solve 存在说明 PoW 已完成、问题在兑换环节；
-                # error 存在则能直接看到拒绝原因，避免只能从 DOM 反推
-                try:
-                    cap_events = driver.execute_script(
-                        "return JSON.stringify((window.__capEvents || []).slice(-6));")
-                    logger_adapter.warning(f"Cap 事件: {cap_events}")
-                except Exception:
-                    pass
+                # 只用 DOM 结构诊断，不再读取注入的全局事件数组。
                 # 失败时输出页面结构诊断并带上「绑定/实名」关键字计数：
                 # 未绑定账号会表现为点开弹窗后无法完成领取，需与 Cap 失败区分
                 dump_page_hints(driver, keywords=("绑定", "实名", "领取", "签到", "验证", "积分"))
@@ -1676,12 +1887,11 @@ def run_checkin(account_user=None, account_pwd=None):
         }
             
     except Exception as e:
-        logger_adapter.error(f"签到任务执行失败: {e}")
-        import traceback
-        logger_adapter.error(f"详细错误信息: {traceback.format_exc()}")
+        logger_adapter.error(f"签到任务执行失败: {type(e).__name__}")
+        logger_adapter.debug(f"异常类型详情: {type(e).__name__}")
         return {
             'status': False,
-            'msg': f'执行异常: {str(e)[:50]}...',
+            'msg': f'执行异常: {type(e).__name__}',
             'points': 0,
             'username': masked_user,
             'retries': retry_stats['count'],
@@ -1695,7 +1905,7 @@ def run_checkin(account_user=None, account_pwd=None):
                     driver.quit()
                     logger_adapter.info("WebDriver 已安全关闭")
                 except Exception as e:
-                    logger_adapter.error(f"关闭 WebDriver 时出错: {e}")
+                    logger_adapter.error(f"关闭 WebDriver 时出错: {type(e).__name__}")
                 
                 time.sleep(1)
                 
@@ -1719,33 +1929,29 @@ def run_checkin(account_user=None, account_pwd=None):
                                 process.wait()
                             logger_adapter.info(f"已终止 ChromeDriver 进程 (PID: {pid})")
                 except Exception as e:
-                    logger_adapter.debug(f"清理 ChromeDriver 进程时出错: {e}")
+                    logger_adapter.debug(f"清理 ChromeDriver 进程时出错: {type(e).__name__}")
                         
             except Exception as e:
-                logger_adapter.error(f"WebDriver 清理过程出现异常: {e}")
+                logger_adapter.error(f"WebDriver 清理过程出现异常: {type(e).__name__}")
 
-        # 注意：此处不再调用 unload_selenium_modules()。
-        # 并发账号共用全局 selenium 模块，任一账号结束时卸载会导致
-        # 其余线程重新导入模块（By/EC 类对象身份变化），存在竞态。
-        # 统一改由 run_all_accounts() 在全部账号结束后调用一次。
+        # 不调用 unload_selenium_modules()：并发账号共用全局模块，卸载会触发
+        # By/EC 重新导入与对象身份变化；进程退出时由解释器统一释放即可。
 
 def parse_accounts():
     usernames_raw = os.getenv("RAINYUN_USER", "").replace("\r\n", "\n").replace("\r", "\n")
     passwords_raw = os.getenv("RAINYUN_PASS", "").replace("\r\n", "\n").replace("\r", "\n")
     
-    usernames = [u for u in usernames_raw.split("\n") if u.strip()]
+    usernames = [u.strip() for u in usernames_raw.split("\n") if u.strip()]
+    # 密码只判断是否为空，不 strip，保留合法密码首尾字符。
     passwords = [p for p in passwords_raw.split("\n") if p.strip()]
-    
-    if len(usernames) != len(passwords):
-        logger.warning(
-            f"用户名({len(usernames)})与密码({len(passwords)})数量不匹配，仅使用前 "
-            f"{min(len(usernames), len(passwords))} 组，请检查配置避免账号漏签"
-        )
-        min_len = min(len(usernames), len(passwords))
-        usernames = usernames[:min_len]
-        passwords = passwords[:min_len]
 
-    accounts = [(u.strip(), p.strip()) for u, p in zip(usernames, passwords) if u.strip() and p.strip()]
+    if len(usernames) != len(passwords):
+        raise ValueError(
+            f"用户名({len(usernames)})与密码({len(passwords)})数量不匹配，"
+            "请检查 RAINYUN_USER / RAINYUN_PASS，不能截断执行")
+
+    accounts = [(u, p) for u, p in zip(usernames, passwords)
+                if u and p and p.strip()]
 
     if not accounts:
         # 原实现会回退到假凭据 username/password 尝试登录，掩盖"未配置账号"的真实原因；
@@ -1780,28 +1986,32 @@ def run_all_accounts():
     # 账号启动间隔上限（秒）：错峰启动降低同源风控概率，行为与原实现一致
     stagger_delay = _safe_int_env("MAX_DELAY", 15, min_value=0)
 
-    accounts = parse_accounts()
+    configured_accounts = parse_accounts()
 
-    # 单账号验证：CHECKIN_ACCOUNT_INDEX=1 表示只执行第 1 个账号（1-based，0=全部）。
-    # 用于在部分账号尚未完成绑定时，先跑通单个账号的完整链路而不被其它账号的失败干扰。
+    # 单账号模式：CHECKIN_ACCOUNT_INDEX 为 1 起的原始账号序号（0=全部）。
+    # 切片后仍保留原始序号，供 CI 产物汇总与缓存键使用。
     account_index = _safe_int_env("CHECKIN_ACCOUNT_INDEX", 0, min_value=0)
     if account_index > 0:
-        if account_index > len(accounts):
+        if account_index > len(configured_accounts):
             raise ValueError(
-                f"CHECKIN_ACCOUNT_INDEX={account_index} 超出账号数量 {len(accounts)}")
-        accounts = [accounts[account_index - 1]]
+                f"CHECKIN_ACCOUNT_INDEX={account_index} 超出账号数量 {len(configured_accounts)}")
+        selected_offsets = [account_index - 1]
+        accounts = [configured_accounts[account_index - 1]]
         logger.info(f"按 CHECKIN_ACCOUNT_INDEX 仅执行第 {account_index} 个账号")
+    else:
+        selected_offsets = list(range(len(configured_accounts)))
+        accounts = configured_accounts
 
-    # 以 index 作为结果键：用户名重复时后写会覆盖前写，导致账号丢失与统计失真
+    # 以局部下标作为结果键，同时保留原始账号序号用于输出与失败索引。
     results = {}
-
     for i, (username, password) in enumerate(accounts):
         results[i] = {
             'username': username,
             'password': password,
             'result': None,
+            'attempt_count': 0,
             'retry_count': 0,
-            'index': i + 1
+            'index': selected_offsets[i] + 1
         }
 
     pending_indexes = list(range(len(accounts)))
@@ -1829,7 +2039,10 @@ def run_all_accounts():
                     upper_bound = max(lower_bound, stagger_delay)
                     start_delay = random.randint(lower_bound, upper_bound)
 
-                retry_info = f"（第 {entry['retry_count'] + 1} 次尝试）" if entry['retry_count'] > 0 else ""
+                entry['attempt_count'] += 1
+                retry_info = (
+                    f"（第 {entry['attempt_count']} 次尝试）"
+                    if entry['attempt_count'] > 1 else "")
                 delay_info = f"（错峰 {start_delay} 秒后开始）" if start_delay else ""
                 logger.info(
                     f"========== 启动账号 {account_idx}/{len(accounts)} {retry_info}{delay_info} ==========")
@@ -1855,25 +2068,25 @@ def run_all_accounts():
                             f"❌ 账号 {account_idx} 签到失败（不可重试）: {result['msg']}")
                     else:
                         logger.error(f"❌ 账号 {account_idx} 签到失败: {result['msg']}")
-                        entry['retry_count'] += 1
-                        if entry['retry_count'] <= max_retries:
+                        if entry['retry_count'] < max_retries:
+                            entry['retry_count'] += 1
                             failed_indexes.append(idx)
                 except Exception as e:
-                    logger.error(f"❌ 账号 {account_idx} 执行异常: {e}")
+                    logger.error(f"❌ 账号 {account_idx} 执行异常: {type(e).__name__}")
                     # 必须写入占位结果：否则 entry['result'] 保持 None，
                     # 通知明细循环会跳过它，导致「失败数」与「明细条数」对不上，
                     # 用户无法判断哪个账号根本没跑完
                     entry['result'] = {
                         'status': False,
-                        'msg': f'执行异常: {type(e).__name__}: {str(e)[:40]}',
+                        'msg': f'执行异常: {type(e).__name__}',
                         'points': 0,
                         'username': mask_username(entry['username']),
                         'retries': entry['retry_count'],
                         'already_done': False,
                         'retryable': True
                     }
-                    entry['retry_count'] += 1
-                    if entry['retry_count'] <= max_retries:
+                    if entry['retry_count'] < max_retries:
+                        entry['retry_count'] += 1
                         failed_indexes.append(idx)
 
         pending_indexes = failed_indexes
@@ -1890,23 +2103,23 @@ def run_all_accounts():
     retry_entries = [(results[i]['username'], results[i]['retry_count'], results[i]['result'])
                      for i in range(len(accounts)) if results[i]['retry_count'] > 0]
     if retry_entries:
-        logger.info(f"重试统计: {len(retry_entries)} 个账号进行了重试")
+        logger.info(f"重试统计: {len(retry_entries)} 个账号已执行重试")
         for username, count, res in retry_entries:
             masked_user = mask_username(username)
             final_status = "成功" if res and res['status'] else "失败"
-            logger.info(f"  - {masked_user}: 重试 {count} 次, 最终{final_status}")
+            logger.info(f"  - {masked_user}: 已重试 {count} 次, 最终{final_status}")
 
     failed_count = len(accounts) - success_count
+    failed_indexes = [
+        results[i]['index'] for i in range(len(accounts))
+        if not (results[i]['result'] and results[i]['result'].get('status'))
+    ]
 
-    # 全部账号成功时记录日期，供 workflow 的跨运行去重使用：
-    # 任一账号失败都不写，确保下一个时段仍会重试，不会因状态误判而漏签。
-    # 单账号验证模式（CHECKIN_ACCOUNT_INDEX>0）不写：它只跑 1 个账号，
-    # 若写入全局状态会让其余账号当天全部被跳过。
-    if accounts and failed_count == 0 and account_index == 0:
+    # 每个矩阵账号使用独立的缓存键与状态文件：本账号成功即可记录日期，
+    # 后续补跑时其他账号不会受影响；失败账号不写日期，继续等待新 runner。
+    if accounts and failed_count == 0:
         if write_checkin_state(run_date):
-            logger.info(f"已记录签到成功日期: {run_date}")
-    elif accounts and failed_count == 0 and account_index > 0:
-        logger.info("单账号验证模式：不写入全局签到状态，避免跳过其余账号")
+            logger.info(f"已记录签到状态日期: {run_date}")
 
     notify_only_failure = os.getenv("NOTIFY_ONLY_FAILURE", "false").lower() == "true"
 
@@ -1984,20 +2197,54 @@ def run_all_accounts():
                 logger.warning(f"发送通知失败: {e}")
                 notification_failed = True
     
-    logger.info("任务完成，执行最终清理...")
+    logger.info("任务完成，检查残留僵尸进程...")
     cleanup_zombie_processes()
     # 不再卸载 selenium 模块：删除 sys.modules 条目会让后续重新导入生成新的类对象
     # （By/EC 身份不一致，脚本自身注释也记录过该竞态），而此调用点已在全部账号结束、
     # 进程即将退出时，卸载对内存没有任何实际收益，只增加风险。
 
-    return success_count > 0
+    # 每个独立 runner 写出结构化结果，交由 ci_accounts.py 汇总与补跑。
+    summary_results = []
+    for i, result in enumerate(final_results):
+        row = dict(result or {
+            'status': False, 'msg': '未返回执行结果', 'points': 0,
+            'username': mask_username(results[i]['username']),
+            'retries': results[i]['retry_count'], 'already_done': False,
+        })
+        row['account_index'] = results[i]['index']
+        summary_results.append(row)
+    result_path = os.getenv("ACCOUNT_RESULT_PATH", "").strip()
+    if result_path:
+        write_account_result(result_path, {
+            'schema': 1,
+            'account_index': account_index if account_index > 0 else 0,
+            'success_count': success_count,
+            'failed_count': failed_count,
+            'failed_indexes': failed_indexes,
+            'results': summary_results,
+        })
+
+    github_output = os.getenv("GITHUB_OUTPUT")
+    if github_output:
+        try:
+            with open(github_output, "a", encoding="utf-8") as out_file:
+                out_file.write(f"failed_count={failed_count}\n")
+                out_file.write(f"success_count={success_count}\n")
+                out_file.write(f"total_count={len(accounts)}\n")
+                out_file.write(
+                    "failed_indexes=" + ",".join(str(i) for i in failed_indexes) + "\n")
+        except Exception as output_error:
+            logger.debug(f"写入 GITHUB_OUTPUT 失败: {type(output_error).__name__}")
+
+    # 任一账号失败都返回失败，避免部分成功被工作流误标为整体成功。
+    return len(accounts) > 0 and failed_count == 0
 
 
 if __name__ == "__main__":
     # 配置（timeout/debug/linux/user/pwd）与 logger 已在模块级初始化，此处不再重复定义
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-    ver = "2.7 (Selenium + Cap PoW)"
+    ver = "2.8 (独立 Runner 隔离执行)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")
@@ -2012,10 +2259,9 @@ if __name__ == "__main__":
         logger.error(f"签到任务执行失败: {run_error}")
         sys.exit(1)
 
-    # 全部账号失败时以非零退出码结束，使工作流标记为失败，
-    # 避免「签到失败但运行显示成功」导致长期无人察觉
+    # 任一账号失败即以非零退出，避免「部分成功但整体绿色」掩盖漏签。
     if not all_succeeded:
-        logger.error("所有账号签到均失败，以失败状态退出")
+        logger.error("存在签到失败账号，以失败状态退出")
         sys.exit(1)
 
     # 签到成功但通知发送失败：同样以非零退出，让工作流兜底通知补发，

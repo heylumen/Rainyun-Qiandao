@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -61,9 +62,14 @@ class ParseAccountsTests(unittest.TestCase):
         self.set("a@a.com\nb@b.com", "p1\np2")
         self.assertEqual(rainyun.parse_accounts(), [("a@a.com", "p1"), ("b@b.com", "p2")])
 
-    def test_mismatch_truncates_to_matched_pairs(self):
+    def test_mismatch_raises_instead_of_truncating(self):
         self.set("a@a.com\nb@b.com\nc@c.com", "p1\np2")
-        self.assertEqual(rainyun.parse_accounts(), [("a@a.com", "p1"), ("b@b.com", "p2")])
+        with self.assertRaises(ValueError):
+            rainyun.parse_accounts()
+
+    def test_password_edge_spaces_preserved(self):
+        self.set("user", " pass ")
+        self.assertEqual(rainyun.parse_accounts(), [("user", " pass ")])
 
     def test_empty_config_raises_instead_of_fake_credentials(self):
         # 修复点：原实现回退到假凭据 username/password 登录，掩盖配置错误
@@ -212,20 +218,16 @@ class GetUrlFromStyleTests(unittest.TestCase):
 
 class DownloadImageBytesTests(unittest.TestCase):
     def test_returns_bytes_on_success(self):
-        with patch("requests.get") as mock_get:
-            mock_get.return_value.status_code = 200
-            mock_get.return_value.content = b"\x89PNG-fake"
+        with patch.object(rainyun, "_download_public_image", return_value=b"\x89PNG-fake") as download:
             self.assertEqual(rainyun.download_image_bytes("https://x/y.jpg"), b"\x89PNG-fake")
-            _, kwargs = mock_get.call_args
-            self.assertIn("timeout", kwargs)
+            self.assertEqual(download.call_args.kwargs["user_agent"], None)
 
     def test_returns_none_on_non_200(self):
-        with patch("requests.get") as mock_get:
-            mock_get.return_value.status_code = 404
+        with patch.object(rainyun, "_download_public_image", side_effect=ValueError("status")):
             self.assertIsNone(rainyun.download_image_bytes("https://x/y.jpg"))
 
     def test_returns_none_on_network_error(self):
-        with patch("requests.get", side_effect=Exception("boom")):
+        with patch.object(rainyun, "_download_public_image", side_effect=Exception("boom")):
             self.assertIsNone(rainyun.download_image_bytes("https://x/y.jpg"))
 
 
@@ -252,7 +254,7 @@ class ConcurrencySharedPathRegressionTests(unittest.TestCase):
     """回归：验证码图片不得再写入共享固定路径，也不得清空整个 temp 目录。"""
 
     def test_no_shared_captcha_file_or_temp_wipe(self):
-        src = open(rainyun.__file__, encoding="utf-8").read()
+        src = Path(rainyun.__file__).read_text(encoding="utf-8")
         self.assertNotIn('os.listdir("temp")', src)
         self.assertNotIn('"temp/captcha.jpg"', src)
         self.assertNotIn('"temp/sprite.jpg"', src)
